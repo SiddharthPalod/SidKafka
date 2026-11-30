@@ -11,6 +11,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 #include <io.h>
 typedef SOCKET sk_socket_t;
@@ -56,6 +57,7 @@ sk_socket_t sk_tcp_listen(const char *host, uint16_t port, int backlog, uint16_t
 sk_socket_t sk_tcp_connect(const char *host, uint16_t port, int timeout_ms);
 int sk_send_all(sk_socket_t sock, const void *buf, size_t len);
 int sk_recv_all(sk_socket_t sock, void *buf, size_t len);
+int sk_sendfile(sk_socket_t sock, FILE *f, uint64_t offset, size_t len);
 
 /* Threading & synchronization */
 typedef void *(*sk_thread_fn)(void *arg);

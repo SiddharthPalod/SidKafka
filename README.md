@@ -26,8 +26,10 @@ A from-scratch, low-bloat C11 implementation of **Apache Kafka** and **Apache Zo
 - **Small Buffer Optimization (SBO) ([Protocol.c](sidkafka/broker/Protocol.c))**:
   - `ProtocolBuffer` embeds a 512-byte inline stack buffer (`SK_PROTO_INLINE_CAP`), avoiding `malloc`/`free` on typical RPCs and only promoting to heap when payloads exceed 512 bytes.
   - All TCP frames use big-endian 4-byte length-prefixed framing (`proto_send_frame` / `proto_recv_frame`).
-- **Keep-Alive Connection Pooling & Batching ([SimpleKafkaClient.c](sidkafka/client/SimpleKafkaClient.c))**:
+- **Keep-Alive Connection Pooling, Consumer Groups & Streams API ([SimpleKafkaClient.c](client/SimpleKafkaClient.c), [Consumer.c](client/Consumer.c), [Streams.c](client/Streams.c))**:
   - `SimpleKafkaClient` caches persistent `TCP_NODELAY` sockets per broker and supports `kafka_client_send_batch` (`SK_MSG_PRODUCE_BATCH`) to amortize RPC round-trips.
+  - **Consumer Groups**: Broker-side Group Coordinator (`JOIN_GROUP`, `LEAVE_GROUP`, `COMMIT_OFFSET`, `FETCH_OFFSET`) with balanced round-robin partition assignment and durable `__consumer_offsets.dat` persistence.
+  - **C Streams API**: Lightweight functional pipeline (`sk_stream_create`, `sk_stream_filter`, `sk_stream_map`, `sk_stream_for_each`, `sk_stream_to`) backed by Consumer Groups.
 - **Live Broker Observability ([metrics.c](sidkafka/common/metrics.c))**:
   - Tracks total/per-RPC counts, bytes/messages produced & fetched, RPS, and power-of-2 microsecond latency histogram percentiles (`p50`, `p95`, `p99`, `min`, `max`).
 
@@ -99,7 +101,7 @@ cmake --build build -j
 Start the long-running SidKafka server (stays online until `Ctrl+C`, prints live metrics every 3s):
 
 ```powershell
-# Terminal 1 (Windows)
+# Terminal 1 (Windows) - optional retention flags: --retention-ms <ms> --retention-bytes <bytes>
 .\build\Release\kafka.exe --server --port 9092 --zk-port 2181
 
 # Terminal 1 (Linux / macOS)

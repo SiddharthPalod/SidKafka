@@ -36,6 +36,7 @@ struct KRaftNode {
     sk_mutex_t lock;
     sk_cond_t commit_cond;
     sk_thread_t ticker_thread;
+    FILE *wal_file;
     volatile int running;
     int started;
 };
@@ -60,6 +61,19 @@ static uint64_t term_at_locked(const KRaftNode *k, uint64_t index) {
     return k->log[index - 1].term;
 }
 
+static void kraft_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static void kraft_put_u64(uint8_t *p, uint64_t v) {
+    for (int i = 7; i >= 0; --i) { p[i] = (uint8_t)v; v >>= 8; }
+}
+static uint32_t kraft_get_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint64_t kraft_get_u64(const uint8_t *p) {
+    uint64_t v = 0; for (int i = 0; i < 8; ++i) v = (v << 8) | p[i]; return v;
+}
+
 static int append_log_entry_locked(KRaftNode *k, uint64_t term, const char *cmd) {
     if (k->log_count == k->log_cap) {
         size_t cap = k->log_cap ? k->log_cap * 2 : 16;
@@ -73,6 +87,18 @@ static int append_log_entry_locked(KRaftNode *k, uint64_t term, const char *cmd)
     e->term = term;
     e->index = k->log_count;
     if (cmd) strncpy(e->command, cmd, sizeof(e->command) - 1);
+
+    if (k->wal_file) {
+        uint32_t clen = (uint32_t)strlen(e->command);
+        uint8_t hdr[24];
+        kraft_put_u64(hdr, e->term);
+        kraft_put_u64(hdr + 8, e->index);
+        kraft_put_u32(hdr + 16, clen);
+        kraft_put_u32(hdr + 20, sk_crc32(e->command, clen));
+        fwrite(hdr, 1, sizeof(hdr), k->wal_file);
+        if (clen > 0) fwrite(e->command, 1, clen, k->wal_file);
+        fflush(k->wal_file);
+    }
     return 0;
 }
 
@@ -487,6 +513,36 @@ KRaftNode *kraft_create(int32_t node_id, const KRaftPeer *peers, size_t peer_cou
     return k;
 }
 
+int kraft_set_wal(KRaftNode *k, const char *wal_path) {
+    if (!k || !wal_path || !wal_path[0]) return -1;
+    sk_mutex_lock(&k->lock);
+    if (k->wal_file) {
+        fclose(k->wal_file);
+        k->wal_file = NULL;
+    }
+    FILE *rf = fopen(wal_path, "rb");
+    if (rf) {
+        uint8_t hdr[24];
+        while (fread(hdr, 1, sizeof(hdr), rf) == sizeof(hdr)) {
+            uint64_t term = kraft_get_u64(hdr);
+            uint64_t idx = kraft_get_u64(hdr + 8);
+            uint32_t clen = kraft_get_u32(hdr + 16);
+            uint32_t crc = kraft_get_u32(hdr + 20);
+            if (clen >= 512) break;
+            char cmd[512] = {0};
+            if (clen > 0 && fread(cmd, 1, clen, rf) != clen) break;
+            if (sk_crc32(cmd, clen) != crc) break;
+            (void)idx;
+            append_log_entry_locked(k, term, cmd);
+            if (term > k->current_term) k->current_term = term;
+        }
+        fclose(rf);
+    }
+    k->wal_file = fopen(wal_path, "ab");
+    sk_mutex_unlock(&k->lock);
+    return k->wal_file ? 0 : -1;
+}
+
 void kraft_set_peers(KRaftNode *k, const KRaftPeer *peers, size_t peer_count) {
     if (!k) return;
     sk_mutex_lock(&k->lock);
@@ -533,6 +589,10 @@ void kraft_stop(KRaftNode *k) {
 void kraft_destroy(KRaftNode *k) {
     if (!k) return;
     kraft_stop(k);
+    if (k->wal_file) {
+        fclose(k->wal_file);
+        k->wal_file = NULL;
+    }
     free(k->peers);
     free(k->next_index);
     free(k->match_index);

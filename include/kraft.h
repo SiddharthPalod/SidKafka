@@ -31,6 +31,7 @@ typedef struct KRaftNode KRaftNode;
 
 KRaftNode *kraft_create(int32_t node_id, const KRaftPeer *peers, size_t peer_count,
                         KRaftApplyCb on_apply, KRaftRoleCb on_role_change, void *ctx);
+int kraft_set_wal(KRaftNode *k, const char *wal_path);
 void kraft_destroy(KRaftNode *k);
 
 int kraft_start(KRaftNode *k);

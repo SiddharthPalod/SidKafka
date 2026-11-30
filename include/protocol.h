@@ -16,12 +16,20 @@ typedef enum {
     SK_MSG_REPLICATE = 0x05,
     SK_MSG_TOPIC_NOTIFICATION = 0x06,
     SK_MSG_PRODUCE_BATCH = 0x07,
+    SK_MSG_JOIN_GROUP = 0x08,
+    SK_MSG_LEAVE_GROUP = 0x09,
+    SK_MSG_COMMIT_OFFSET = 0x0a,
+    SK_MSG_FETCH_OFFSET = 0x0b,
     SK_MSG_PRODUCE_RESPONSE = 0x11,
     SK_MSG_FETCH_RESPONSE = 0x12,
     SK_MSG_METADATA_RESPONSE = 0x13,
     SK_MSG_CREATE_TOPIC_RESPONSE = 0x14,
     SK_MSG_REPLICATE_RESPONSE = 0x15,
     SK_MSG_TOPIC_NOTIFICATION_RESPONSE = 0x16,
+    SK_MSG_JOIN_GROUP_RESP = 0x18,
+    SK_MSG_LEAVE_GROUP_RESP = 0x19,
+    SK_MSG_COMMIT_OFFSET_RESP = 0x1a,
+    SK_MSG_FETCH_OFFSET_RESP = 0x1b,
     SK_MSG_RAFT_VOTE_REQ = 0x21,
     SK_MSG_RAFT_VOTE_RESP = 0x22,
     SK_MSG_RAFT_APPEND_REQ = 0x23,
@@ -101,6 +109,19 @@ typedef struct {
     char *error_message;
 } StatusResult;
 
+typedef struct {
+    int32_t *partitions;
+    uint32_t partition_count;
+    int32_t error_code;
+    char *error_message;
+} JoinGroupResult;
+
+typedef struct {
+    int64_t offset;
+    int32_t error_code;
+    char *error_message;
+} FetchOffsetResult;
+
 /* Buffer lifecycle */
 void proto_buf_init(ProtocolBuffer *b);
 void proto_buf_init_view(ProtocolBuffer *b, const uint8_t *data, size_t len);
@@ -130,6 +151,10 @@ ProtocolBuffer encodeMetadataRequest(void);
 ProtocolBuffer encodeCreateTopicRequest(const char *topic, int32_t partitions, int16_t replication_factor);
 ProtocolBuffer encodeReplicateRequest(const char *topic, int32_t partition, int64_t offset, const uint8_t *message, uint32_t message_length);
 ProtocolBuffer encodeTopicNotification(const char *topic);
+ProtocolBuffer encodeJoinGroupRequest(const char *group_id, const char *member_id, const char *topic);
+ProtocolBuffer encodeLeaveGroupRequest(const char *group_id, const char *member_id);
+ProtocolBuffer encodeCommitOffsetRequest(const char *group_id, const char *topic, int32_t partition, int64_t offset);
+ProtocolBuffer encodeFetchOffsetRequest(const char *group_id, const char *topic, int32_t partition);
 
 /* Response encoders */
 ProtocolBuffer encodeProduceResponse(int64_t offset, int32_t error_code, const char *error_message);
@@ -138,6 +163,8 @@ ProtocolBuffer encodeMetadataResponse(const BrokerMetadata *brokers, uint32_t br
                                       const TopicMetadata *topics, uint32_t topic_count,
                                       int32_t error_code, const char *error_message);
 ProtocolBuffer encodeStatusResponse(SkMsgType type, int32_t error_code, const char *error_message);
+ProtocolBuffer encodeJoinGroupResponse(const int32_t *partitions, uint32_t count, int32_t error_code, const char *error_message);
+ProtocolBuffer encodeFetchOffsetResponse(int64_t offset, int32_t error_code, const char *error_message);
 ProtocolBuffer encodeErrorResponse(int32_t error_code, const char *error_message);
 
 /* Response decoders */
@@ -145,6 +172,8 @@ ProduceResult decodeProduceResponse(ProtocolBuffer *b);
 FetchResult decodeFetchResponse(ProtocolBuffer *b);
 MetadataResult decodeMetadataResponse(ProtocolBuffer *b);
 StatusResult decodeStatusResponse(ProtocolBuffer *b, SkMsgType expected_type);
+JoinGroupResult decodeJoinGroupResponse(ProtocolBuffer *b);
+FetchOffsetResult decodeFetchOffsetResponse(ProtocolBuffer *b);
 
 /* Frame transport: [4-byte big-endian length][payload] */
 int proto_send_frame(sk_socket_t sock, const ProtocolBuffer *b);
@@ -156,5 +185,7 @@ void freeProduceResult(ProduceResult *r);
 void freeFetchResult(FetchResult *r);
 void freeMetadataResult(MetadataResult *r);
 void freeStatusResult(StatusResult *r);
+void freeJoinGroupResult(JoinGroupResult *r);
+void freeFetchOffsetResult(FetchOffsetResult *r);
 
 #endif /* SIDKAFKA_PROTOCOL_H */

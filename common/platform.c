@@ -11,6 +11,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/sendfile.h>
+#endif
 #endif
 
 int sk_net_init(void) {
@@ -233,6 +236,35 @@ int sk_recv_all(sk_socket_t sock, void *buf, size_t len) {
         }
         if (n == 0) return -1;
         recvd += (size_t)n;
+    }
+    return 0;
+}
+
+int sk_sendfile(sk_socket_t sock, FILE *f, uint64_t offset, size_t len) {
+    if (!f || len == 0) return 0;
+#ifdef __linux__
+    int fd = fileno(f);
+    off_t off = (off_t)offset;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = sendfile(sock, fd, &off, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        sent += (size_t)n;
+    }
+    if (sent == len) return 0;
+#endif
+    /* Zero-allocation 16KB stack-buffer fallback (Windows / non-Linux / partial sendfile) */
+    uint8_t buf[16384];
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = (len - done) > sizeof(buf) ? sizeof(buf) : (len - done);
+        if (sk_pread_file(f, offset + done, buf, chunk) != 0) return -1;
+        if (sk_send_all(sock, buf, chunk) != 0) return -1;
+        done += chunk;
     }
     return 0;
 }

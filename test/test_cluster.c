@@ -288,6 +288,8 @@ static void test_multi_client_multi_broker_concurrency(void) {
 }
 
 int main(void) {
+    setbuf(stdout, NULL);
+    setbuf(stderr, NULL);
     sk_net_init();
     RUN_TEST(test_cluster_partitioning_replication_and_failover);
     RUN_TEST(test_producer_and_consumer_apis);

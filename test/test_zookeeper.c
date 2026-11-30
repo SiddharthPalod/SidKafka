@@ -205,6 +205,62 @@ static void test_local_session_and_ping(void) {
     zk_server_destroy(srv);
 }
 
+static void test_wal_persistence_and_recovery(void) {
+    const char *wal_path = "test_zk_recovery.wal";
+    remove(wal_path);
+
+    /* Phase 1: write persistent, reconfig, set, delete, and ephemeral nodes */
+    ZkServer *srv1 = zk_server_create("127.0.0.1", 0);
+    ASSERT_EQ(zk_server_set_wal(srv1, wal_path), 0);
+    ASSERT_EQ(zk_server_start(srv1), 0);
+
+    ZkClient *c1 = zk_client_create("127.0.0.1", zk_server_port(srv1));
+    ASSERT_EQ(zk_client_connect(c1), 0);
+    ASSERT_EQ(zk_create_persistent(c1, "/topics/wal-topic", "p=3"), 0);
+    ASSERT_EQ(zk_set_data(c1, "/topics/wal-topic", "p=6"), 0);
+    ASSERT_EQ(zk_create_persistent(c1, "/topics/temp", "del"), 0);
+    ASSERT_EQ(zk_delete_node(c1, "/topics/temp"), 0);
+    ASSERT_EQ(zk_create_ephemeral(c1, "/brokers/ids/99", "ephemeral"), 0);
+    ASSERT_EQ(zk_reconfig(c1, "server.1=127.0.0.1:2181:participant;server.2=127.0.0.1:2182:participant"), 0);
+
+    zk_client_destroy(c1);
+    zk_server_destroy(srv1);
+
+    /* Phase 2: restart a brand-new ZkServer from the same WAL file */
+    ZkServer *srv2 = zk_server_create("127.0.0.1", 0);
+    ASSERT_EQ(zk_server_set_wal(srv2, wal_path), 0);
+    ASSERT_EQ(zk_server_start(srv2), 0);
+
+    ZkClient *c2 = zk_client_create("127.0.0.1", zk_server_port(srv2));
+    ASSERT_EQ(zk_client_connect(c2), 0);
+
+    char *val = NULL;
+    ASSERT_EQ(zk_get_data(c2, "/topics/wal-topic", &val), 0);
+    ASSERT_STR_EQ(val, "p=6");
+    free(val);
+
+    ASSERT_EQ(zk_exists(c2, "/topics/temp"), 0);
+    ASSERT_EQ(zk_exists(c2, "/brokers/ids/99"), 0); /* Ephemeral must NOT survive restart */
+
+    char *cfg = NULL;
+    ASSERT_EQ(zk_get_config(c2, &cfg), 0);
+    ASSERT_STR_EQ(cfg, "server.1=127.0.0.1:2181:participant;server.2=127.0.0.1:2182:participant");
+    free(cfg);
+
+    /* Test pipelined batch GET */
+    const char *bpaths[2] = {"/topics/wal-topic", "/zookeeper/config"};
+    char *bvals[2] = {NULL, NULL};
+    ASSERT_EQ(zk_get_data_batch(c2, bpaths, bvals, 2), 0);
+    ASSERT_STR_EQ(bvals[0], "p=6");
+    ASSERT_STR_EQ(bvals[1], "server.1=127.0.0.1:2181:participant;server.2=127.0.0.1:2182:participant");
+    free(bvals[0]);
+    free(bvals[1]);
+
+    zk_client_destroy(c2);
+    zk_server_destroy(srv2);
+    remove(wal_path);
+}
+
 int main(void) {
     sk_net_init();
     RUN_TEST(test_znode_crud_and_ephemeral_cleanup);
@@ -213,6 +269,7 @@ int main(void) {
     RUN_TEST(test_container_and_ttl_znodes);
     RUN_TEST(test_persistent_and_recursive_watches);
     RUN_TEST(test_local_session_and_ping);
+    RUN_TEST(test_wal_persistence_and_recovery);
     sk_net_cleanup();
     TEST_SUMMARY();
 }

@@ -110,15 +110,27 @@ static void *zk_mc_worker(void *arg) {
         zk_client_destroy(c);
         return NULL;
     }
-    char path[64];
-    for (int i = 0; i < ZK_MC_OPS_PER_THREAD; ++i) {
-        snprintf(path, sizeof(path), "/bench_mc/t%d_n%d", a->tid, i);
-        if (a->is_write) {
+    if (a->is_write) {
+        char path[64];
+        for (int i = 0; i < ZK_MC_OPS_PER_THREAD; ++i) {
+            snprintf(path, sizeof(path), "/bench_mc/t%d_n%d", a->tid, i);
             zk_create_persistent(c, path, "127.0.0.1:9092");
-        } else {
-            char *v = NULL;
-            zk_get_data(c, path, &v);
-            free(v);
+        }
+    } else {
+        char path_bufs[32][64];
+        const char *ptrs[32];
+        char *vals[32];
+        for (int i = 0; i < 32; ++i) ptrs[i] = path_bufs[i];
+        int done = 0;
+        while (done < ZK_MC_OPS_PER_THREAD) {
+            int chunk = (ZK_MC_OPS_PER_THREAD - done) > 32 ? 32 : (ZK_MC_OPS_PER_THREAD - done);
+            for (int i = 0; i < chunk; ++i) {
+                snprintf(path_bufs[i], sizeof(path_bufs[i]), "/bench_mc/t%d_n%d", a->tid, done + i);
+            }
+            if (zk_get_data_batch(c, ptrs, vals, (size_t)chunk) == 0) {
+                for (int i = 0; i < chunk; ++i) free(vals[i]);
+            }
+            done += chunk;
         }
     }
     zk_client_destroy(c);
@@ -377,7 +389,7 @@ int main(void) {
     print_cmp_row("Kafka 1-Broker Consume (pull)", e2e_cons_mps, 22000.0, "msg/s");
     print_cmp_row("Kafka 1-by-1 RPC vs ActiveMQ", e2e_single_rps, 400.0, "msg/s");
     print_cmp_row("ZK 8-Client Write (CREATE)", zk_mc_write_ops, 20000.0, "ops/s");
-    print_cmp_row("ZK 8-Client Read (GET)", zk_mc_read_ops, 80000.0, "ops/s");
+    print_cmp_row("ZK 8-Client Read (GET batch32)", zk_mc_read_ops, 80000.0, "ops/s");
 
     printf("\n====================================================================================\n");
     printf(" WHO WON? vs. Modern Kafka (KRaft / OpenMessaging Benchmark, acks=1, 2020-2024)\n");

@@ -19,12 +19,13 @@ add_library(sidkafka_core STATIC
     client/SimpleKafkaClient.c
     client/Producer.c
     client/Consumer.c
+    client/Streams.c
 )
 
 target_include_directories(sidkafka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(WIN32)
-    target_link_libraries(sidkafka_core PUBLIC ws2_32)
+    target_link_libraries(sidkafka_core PUBLIC ws2_32 mswsock)
     target_compile_definitions(sidkafka_core PUBLIC _CRT_SECURE_NO_WARNINGS)
 else()
     find_package(Threads REQUIRED)

@@ -84,6 +84,7 @@ static int add_segment_entry(Partition *p, uint64_t base_offset) {
     PartitionSegment *seg = &p->segments[p->segment_count++];
     memset(seg, 0, sizeof(*seg));
     seg->base_offset = base_offset;
+    seg->last_append_ms = sk_now_ms();
     format_segment_paths(p->base_dir, base_offset,
                          seg->log_path, sizeof(seg->log_path),
                          seg->index_path, sizeof(seg->index_path));
@@ -157,11 +158,42 @@ static void offload_cold_segments_locked(Partition *p) {
     }
 }
 
+static int enforce_retention_locked(Partition *p) {
+    if (!p || p->segment_count <= 1) return 0;
+    if (p->config.retention_ms == 0 && p->config.retention_bytes == 0) return 0;
+
+    uint64_t now_ms = sk_now_ms();
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < p->segment_count; ++i) {
+        total_bytes += p->segments[i].log_bytes;
+    }
+
+    int deleted = 0;
+    while (p->segment_count > 1) {
+        PartitionSegment *oldest = &p->segments[0];
+        int expired_ttl = (p->config.retention_ms > 0 &&
+                           (now_ms - oldest->last_append_ms) >= p->config.retention_ms);
+        int over_size = (p->config.retention_bytes > 0 && total_bytes > p->config.retention_bytes);
+        if (!expired_ttl && !over_size) break;
+
+        remove(oldest->log_path);
+        remove(oldest->index_path);
+        total_bytes -= oldest->log_bytes;
+        memmove(&p->segments[0], &p->segments[1], (p->segment_count - 1) * sizeof(PartitionSegment));
+        p->segment_count--;
+        deleted++;
+    }
+    return deleted;
+}
+
 static int create_new_segment(Partition *p, uint64_t base_offset) {
     if (add_segment_entry(p, base_offset) != 0) return -1;
     PartitionSegment *seg = &p->segments[p->segment_count - 1];
     int rc = open_active_segment(p, seg);
-    if (rc == 0) offload_cold_segments_locked(p);
+    if (rc == 0) {
+        enforce_retention_locked(p);
+        offload_cold_segments_locked(p);
+    }
     return rc;
 }
 
@@ -327,6 +359,7 @@ static int append_locked(Partition *p, uint64_t offset, const uint8_t *data, uin
     else fflush(p->active_log);
 
     active->log_bytes += rec_size;
+    active->last_append_ms = sk_now_ms();
 
     /* Sparse index: always index first record of segment or every index_interval_bytes. */
     if (active->index_bytes == 0 || (rec_pos - active->last_indexed_pos) >= p->config.index_interval_bytes) {
@@ -510,10 +543,147 @@ done:
     return 0;
 }
 
+typedef struct {
+    size_t seg_idx;
+    uint64_t rec_offset;
+    uint64_t payload_pos;
+    uint32_t length;
+} FetchSlice;
+
+int partition_sendfile_fetch(Partition *p, uint64_t offset, uint32_t max_bytes, sk_socket_t sock) {
+    if (!p) return -1;
+
+    sk_rwlock_rdlock(&p->lock);
+    if (p->segment_count == 0 || offset >= p->next_offset) {
+        sk_rwlock_rdunlock(&p->lock);
+        ProtocolBuffer empty = encodeFetchResponse(NULL, 0, 0, "");
+        int rc = proto_send_frame(sock, &empty);
+        freeProtocolBuffer(&empty);
+        return rc;
+    }
+
+    size_t seg_idx = find_segment_index(p, offset);
+    uint32_t bytes_planned = 0;
+    uint32_t count = 0;
+    uint32_t cap = 32;
+    FetchSlice stack_slices[32];
+    FetchSlice *slices = stack_slices;
+    int heap_slices = 0;
+
+    for (size_t s = seg_idx; s < p->segment_count; ++s) {
+        const PartitionSegment *seg = &p->segments[s];
+        uint64_t pos = (s == seg_idx) ? find_position_in_index(seg, offset) : 0;
+        FILE *lf = fopen(seg->log_path, "rb");
+        if (!lf) break;
+
+        uint8_t hdr[LOG_REC_HDR_SIZE];
+        while (pos + LOG_REC_HDR_SIZE <= seg->log_bytes) {
+            if (sk_pread_file(lf, pos, hdr, LOG_REC_HDR_SIZE) != 0) break;
+            uint64_t rec_off = get_be64(hdr);
+            uint32_t rec_len = get_be32(hdr + 8);
+            if (pos + LOG_REC_HDR_SIZE + rec_len > seg->log_bytes) break;
+            uint64_t payload_pos = pos + LOG_REC_HDR_SIZE;
+            pos = payload_pos + rec_len;
+
+            if (rec_off < offset) continue;
+            if (max_bytes > 0 && count > 0 && bytes_planned + rec_len > max_bytes) {
+                fclose(lf);
+                goto send_slices;
+            }
+
+            if (count == cap) {
+                uint32_t ncap = cap * 2;
+                FetchSlice *arr = (FetchSlice *)malloc((size_t)ncap * sizeof(*arr));
+                if (!arr) {
+                    fclose(lf);
+                    if (heap_slices) free(slices);
+                    sk_rwlock_rdunlock(&p->lock);
+                    return -1;
+                }
+                memcpy(arr, slices, count * sizeof(*arr));
+                if (heap_slices) free(slices);
+                slices = arr;
+                heap_slices = 1;
+                cap = ncap;
+            }
+            slices[count].seg_idx = s;
+            slices[count].rec_offset = rec_off;
+            slices[count].payload_pos = payload_pos;
+            slices[count].length = rec_len;
+            count++;
+            bytes_planned += rec_len;
+
+            if (max_bytes > 0 && bytes_planned >= max_bytes) {
+                fclose(lf);
+                goto send_slices;
+            }
+        }
+        fclose(lf);
+    }
+
+send_slices:;
+    uint64_t frame_len = 1ULL + 4ULL + 2ULL + 4ULL;
+    for (uint32_t i = 0; i < count; ++i) frame_len += 12ULL + slices[i].length;
+    if (frame_len > SK_PROTO_MAX_FRAME) {
+        if (heap_slices) free(slices);
+        sk_rwlock_rdunlock(&p->lock);
+        return -1;
+    }
+
+    uint8_t resp_hdr[15];
+    put_be32(resp_hdr, (uint32_t)frame_len);
+    resp_hdr[4] = SK_MSG_FETCH_RESPONSE;
+    put_be32(resp_hdr + 5, 0); /* error_code = 0 */
+    resp_hdr[9] = 0;
+    resp_hdr[10] = 0; /* error_message = "" */
+    put_be32(resp_hdr + 11, count);
+    if (sk_send_all(sock, resp_hdr, sizeof(resp_hdr)) != 0) {
+        if (heap_slices) free(slices);
+        sk_rwlock_rdunlock(&p->lock);
+        return -1;
+    }
+
+    FILE *cur_file = NULL;
+    size_t cur_seg = SIZE_MAX;
+    int rc = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (slices[i].seg_idx != cur_seg) {
+            if (cur_file) fclose(cur_file);
+            cur_seg = slices[i].seg_idx;
+            cur_file = fopen(p->segments[cur_seg].log_path, "rb");
+            if (!cur_file) {
+                rc = -1;
+                break;
+            }
+        }
+        uint8_t rec_meta[12];
+        put_be64(rec_meta, slices[i].rec_offset);
+        put_be32(rec_meta + 8, slices[i].length);
+        if (sk_send_all(sock, rec_meta, sizeof(rec_meta)) != 0 ||
+            (slices[i].length > 0 &&
+             sk_sendfile(sock, cur_file, slices[i].payload_pos, slices[i].length) != 0)) {
+            rc = -1;
+            break;
+        }
+    }
+    if (cur_file) fclose(cur_file);
+    if (heap_slices) free(slices);
+    sk_rwlock_rdunlock(&p->lock);
+    return rc;
+}
+
 void partition_free_messages(FetchMessage *msgs, uint32_t count) {
     if (!msgs) return;
     for (uint32_t i = 0; i < count; ++i) free(msgs[i].data);
     free(msgs);
+}
+
+int partition_enforce_retention(Partition *p) {
+    if (!p) return 0;
+    sk_rwlock_wrlock(&p->lock);
+    int deleted = enforce_retention_locked(p);
+    sk_rwlock_wrunlock(&p->lock);
+    return deleted;
 }
 
 uint64_t partition_next_offset(Partition *p) {
@@ -522,6 +692,23 @@ uint64_t partition_next_offset(Partition *p) {
     uint64_t off = p->next_offset;
     sk_rwlock_rdunlock(&p->lock);
     return off;
+}
+
+uint64_t partition_base_offset(Partition *p) {
+    if (!p) return 0;
+    sk_rwlock_rdlock(&p->lock);
+    uint64_t base = p->segment_count > 0 ? p->segments[0].base_offset : 0;
+    sk_rwlock_rdunlock(&p->lock);
+    return base;
+}
+
+uint64_t partition_total_bytes(Partition *p) {
+    if (!p) return 0;
+    sk_rwlock_rdlock(&p->lock);
+    uint64_t total = 0;
+    for (size_t i = 0; i < p->segment_count; ++i) total += p->segments[i].log_bytes;
+    sk_rwlock_rdunlock(&p->lock);
+    return total;
 }
 
 size_t partition_segment_count(Partition *p) {

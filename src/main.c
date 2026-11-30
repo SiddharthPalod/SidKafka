@@ -15,20 +15,33 @@ static void on_sigint(int sig) {
     g_keep_running = 0;
 }
 
-static int run_server(uint16_t port, uint16_t zk_port, const char *topic, int partitions, const char *data_dir) {
+static int run_server(uint16_t port, uint16_t zk_port, const char *topic, int partitions,
+                      const char *data_dir, uint64_t retention_ms, uint64_t retention_bytes) {
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
 
-    printf("Starting SidKafka Server (port=%u, zk_port=%u, data=%s)...\n",
-           (unsigned)port, (unsigned)zk_port, data_dir);
+    printf("Starting SidKafka Server (port=%u, zk_port=%u, data=%s, retention_ms=%llu, retention_bytes=%llu)...\n",
+           (unsigned)port, (unsigned)zk_port, data_dir,
+           (unsigned long long)retention_ms, (unsigned long long)retention_bytes);
 
     ZkServer *zk = zk_server_create("127.0.0.1", zk_port);
-    if (!zk || zk_server_start(zk) != 0) {
+    if (!zk) {
+        fprintf(stderr, "Failed to create ZooKeeper\n");
+        return 1;
+    }
+    sk_mkdir_p(data_dir);
+    char zk_wal[512];
+    snprintf(zk_wal, sizeof(zk_wal), "%s/zk.wal", data_dir);
+    zk_server_set_wal(zk, zk_wal);
+    if (zk_server_start(zk) != 0) {
         fprintf(stderr, "Failed to start ZooKeeper on port %u\n", (unsigned)zk_port);
+        zk_server_destroy(zk);
         return 1;
     }
 
     BrokerConfig cfg = broker_default_config(1, "127.0.0.1", port, "127.0.0.1", zk_server_port(zk), data_dir);
+    cfg.partition_config.retention_ms = retention_ms;
+    cfg.partition_config.retention_bytes = retention_bytes;
     SimpleKafkaBroker *broker = broker_create(&cfg);
     if (!broker || broker_start(broker) != 0) {
         fprintf(stderr, "Failed to start Kafka broker on port %u\n", (unsigned)port);
@@ -149,6 +162,8 @@ int main(int argc, char *argv[]) {
     const char *topic = "live-stream";
     int partitions = 3;
     const char *data_dir = "server_data";
+    uint64_t retention_ms = 0;
+    uint64_t retention_bytes = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--server") == 0) is_server = 1;
@@ -157,9 +172,11 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--topic") == 0 && i + 1 < argc) topic = argv[++i];
         else if (strcmp(argv[i], "--partitions") == 0 && i + 1 < argc) partitions = atoi(argv[++i]);
         else if (strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir = argv[++i];
+        else if (strcmp(argv[i], "--retention-ms") == 0 && i + 1 < argc) retention_ms = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--retention-bytes") == 0 && i + 1 < argc) retention_bytes = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("SidKafka C Engine\n"
-                   "  %s --server [--port 9092] [--zk-port 2181] [--topic live-stream] [--partitions 3] [--data-dir server_data]\n"
+                   "  %s --server [--port 9092] [--zk-port 2181] [--topic live-stream] [--partitions 3] [--data-dir server_data] [--retention-ms 0] [--retention-bytes 0]\n"
                    "  %s --demo\n",
                    argv[0], argv[0]);
             sk_net_cleanup();
@@ -167,7 +184,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    int rc = is_server ? run_server(port, zk_port, topic, partitions, data_dir) : run_demo();
+    int rc = is_server ? run_server(port, zk_port, topic, partitions, data_dir, retention_ms, retention_bytes)
+                       : run_demo();
     sk_net_cleanup();
     return rc;
 }

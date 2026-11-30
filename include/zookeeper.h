@@ -52,6 +52,7 @@ typedef enum {
 typedef struct ZkServer ZkServer;
 
 ZkServer *zk_server_create(const char *host, uint16_t port);
+int zk_server_set_wal(ZkServer *srv, const char *wal_path);
 int zk_server_start(ZkServer *srv);
 void zk_server_stop(ZkServer *srv);
 void zk_server_destroy(ZkServer *srv);

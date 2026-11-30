@@ -222,6 +222,50 @@ ProtocolBuffer encodeTopicNotification(const char *topic) {
     return finish_buffer(b, ok);
 }
 
+ProtocolBuffer encodeJoinGroupRequest(const char *group_id, const char *member_id, const char *topic) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = group_id && member_id && topic &&
+             proto_put_u8(&b, SK_MSG_JOIN_GROUP) &&
+             proto_put_string(&b, group_id) &&
+             proto_put_string(&b, member_id) &&
+             proto_put_string(&b, topic);
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeLeaveGroupRequest(const char *group_id, const char *member_id) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = group_id && member_id &&
+             proto_put_u8(&b, SK_MSG_LEAVE_GROUP) &&
+             proto_put_string(&b, group_id) &&
+             proto_put_string(&b, member_id);
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeCommitOffsetRequest(const char *group_id, const char *topic, int32_t partition, int64_t offset) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = group_id && topic &&
+             proto_put_u8(&b, SK_MSG_COMMIT_OFFSET) &&
+             proto_put_string(&b, group_id) &&
+             proto_put_string(&b, topic) &&
+             proto_put_u32(&b, (uint32_t)partition) &&
+             proto_put_u64(&b, (uint64_t)offset);
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeFetchOffsetRequest(const char *group_id, const char *topic, int32_t partition) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = group_id && topic &&
+             proto_put_u8(&b, SK_MSG_FETCH_OFFSET) &&
+             proto_put_string(&b, group_id) &&
+             proto_put_string(&b, topic) &&
+             proto_put_u32(&b, (uint32_t)partition);
+    return finish_buffer(b, ok);
+}
+
 /* Response encoders */
 ProtocolBuffer encodeProduceResponse(int64_t offset, int32_t error_code, const char *error_message) {
     ProtocolBuffer b;
@@ -284,6 +328,29 @@ ProtocolBuffer encodeStatusResponse(SkMsgType type, int32_t error_code, const ch
     ProtocolBuffer b;
     proto_buf_init(&b);
     int ok = proto_put_u8(&b, (uint8_t)type) &&
+             proto_put_u32(&b, (uint32_t)error_code) &&
+             proto_put_string(&b, error_message ? error_message : "");
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeJoinGroupResponse(const int32_t *partitions, uint32_t count, int32_t error_code, const char *error_message) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = proto_put_u8(&b, SK_MSG_JOIN_GROUP_RESP) &&
+             proto_put_u32(&b, (uint32_t)error_code) &&
+             proto_put_string(&b, error_message ? error_message : "") &&
+             proto_put_u32(&b, count);
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        ok = proto_put_u32(&b, (uint32_t)partitions[i]);
+    }
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeFetchOffsetResponse(int64_t offset, int32_t error_code, const char *error_message) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = proto_put_u8(&b, SK_MSG_FETCH_OFFSET_RESP) &&
+             proto_put_u64(&b, (uint64_t)offset) &&
              proto_put_u32(&b, (uint32_t)error_code) &&
              proto_put_string(&b, error_message ? error_message : "");
     return finish_buffer(b, ok);
@@ -444,11 +511,64 @@ StatusResult decodeStatusResponse(ProtocolBuffer *b, SkMsgType expected_type) {
     return r;
 }
 
+JoinGroupResult decodeJoinGroupResponse(ProtocolBuffer *b) {
+    JoinGroupResult r = {NULL, 0, -1, NULL};
+    uint8_t type;
+    uint32_t code, cnt;
+    if (!proto_get_u8(b, &type) || type != SK_MSG_JOIN_GROUP_RESP || !proto_get_u32(b, &code)) return r;
+    r.error_code = (int32_t)code;
+    r.error_message = proto_get_string(b);
+    if (!r.error_message || !proto_get_u32(b, &cnt) || cnt > (b->length - b->position) / 4) {
+        r.error_code = -1;
+        return r;
+    }
+    r.partitions = cnt ? (int32_t *)malloc((size_t)cnt * sizeof(int32_t)) : NULL;
+    if (cnt && !r.partitions) {
+        r.error_code = -1;
+        return r;
+    }
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uint32_t pid;
+        if (!proto_get_u32(b, &pid)) {
+            r.error_code = -1;
+            return r;
+        }
+        r.partitions[i] = (int32_t)pid;
+        r.partition_count++;
+    }
+    return r;
+}
+
+FetchOffsetResult decodeFetchOffsetResponse(ProtocolBuffer *b) {
+    FetchOffsetResult r = {-1, -1, NULL};
+    uint8_t type;
+    uint64_t off;
+    uint32_t code;
+    if (!proto_get_u8(b, &type) || type != SK_MSG_FETCH_OFFSET_RESP ||
+        !proto_get_u64(b, &off) || !proto_get_u32(b, &code)) {
+        return r;
+    }
+    r.offset = (int64_t)off;
+    r.error_code = (int32_t)code;
+    r.error_message = proto_get_string(b);
+    if (!r.error_message) r.error_code = -1;
+    return r;
+}
+
 int proto_send_frame(sk_socket_t sock, const ProtocolBuffer *b) {
     if (!b || b->length > SK_PROTO_MAX_FRAME) return -1;
     const uint8_t *ptr = proto_buf_cdata(b);
     if (b->length > 0 && !ptr) return -1;
     uint32_t len = (uint32_t)b->length;
+    if (len <= SK_PROTO_INLINE_CAP) {
+        uint8_t pkt[4 + SK_PROTO_INLINE_CAP];
+        pkt[0] = (uint8_t)(len >> 24);
+        pkt[1] = (uint8_t)(len >> 16);
+        pkt[2] = (uint8_t)(len >> 8);
+        pkt[3] = (uint8_t)len;
+        if (len > 0) memcpy(pkt + 4, ptr, len);
+        return sk_send_all(sock, pkt, 4 + len);
+    }
     uint8_t hdr[4] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
     if (sk_send_all(sock, hdr, 4) != 0) return -1;
     if (len > 0 && sk_send_all(sock, ptr, len) != 0) return -1;
@@ -520,6 +640,20 @@ void freeMetadataResult(MetadataResult *r) {
 }
 
 void freeStatusResult(StatusResult *r) {
+    if (r) {
+        free(r->error_message);
+        r->error_message = NULL;
+    }
+}
+
+void freeJoinGroupResult(JoinGroupResult *r) {
+    if (!r) return;
+    free(r->partitions);
+    free(r->error_message);
+    memset(r, 0, sizeof(*r));
+}
+
+void freeFetchOffsetResult(FetchOffsetResult *r) {
     if (r) {
         free(r->error_message);
         r->error_message = NULL;

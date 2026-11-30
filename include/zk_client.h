@@ -26,6 +26,7 @@ int zk_create_container(ZkClient *c, const char *path, const char *data);
 int zk_create_ttl(ZkClient *c, const char *path, const char *data, uint64_t ttl_ms);
 int zk_exists(ZkClient *c, const char *path);
 int zk_get_data(ZkClient *c, const char *path, char **out_data);
+int zk_get_data_batch(ZkClient *c, const char **paths, char **out_values, size_t count);
 int zk_set_data(ZkClient *c, const char *path, const char *data);
 int zk_delete_node(ZkClient *c, const char *path);
 int zk_get_children(ZkClient *c, const char *path, char ***out_children, size_t *out_count);

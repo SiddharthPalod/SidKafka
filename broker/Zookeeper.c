@@ -8,6 +8,22 @@
 #define ZK_WORKER_THREADS 8
 #define ZK_SLAB_BLOCK_SIZE 256
 #define ZK_SBO_DATA_CAP 64
+#define ZK_CACHE_STRIPES 64
+#define ZK_CACHE_WAYS 4
+
+typedef struct {
+    int valid;
+    uint64_t hash;
+    char path[128];
+    char data[ZK_SBO_DATA_CAP];
+    uint16_t len;
+} ZkCacheEntry;
+
+typedef struct {
+    sk_rwlock_t lock;
+    ZkCacheEntry ways[ZK_CACHE_WAYS];
+    uint32_t rr;
+} ZkCacheStripe;
 
 typedef struct {
     sk_socket_t fd;
@@ -84,6 +100,7 @@ struct ZkServer {
     size_t pwatch_cap;
 
     sk_rwlock_t rwlock;
+    ZkCacheStripe rcache[ZK_CACHE_STRIPES];
     sk_mutex_t conn_lock;
     ZkClientConn conns[ZK_MAX_CLIENTS];
 
@@ -97,6 +114,8 @@ struct ZkServer {
     sk_thread_t accept_thread;
     sk_thread_t ttl_thread;
     sk_thread_t workers[ZK_WORKER_THREADS];
+    FILE *wal_file;
+    uint64_t next_zxid;
     volatile int running;
     int started;
 };
@@ -129,6 +148,67 @@ static uint64_t fnv1a_hash(const char *s) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+static int rcache_lookup(ZkServer *srv, const char *path, uint64_t h, char *out_buf, size_t *out_len) {
+    if (!path || strlen(path) >= 128) return 0;
+    ZkCacheStripe *st = &srv->rcache[h & (ZK_CACHE_STRIPES - 1)];
+    int hit = 0;
+    sk_rwlock_rdlock(&st->lock);
+    for (int i = 0; i < ZK_CACHE_WAYS; ++i) {
+        if (st->ways[i].valid && st->ways[i].hash == h && strcmp(st->ways[i].path, path) == 0) {
+            *out_len = st->ways[i].len;
+            if (st->ways[i].len > 0) memcpy(out_buf, st->ways[i].data, st->ways[i].len);
+            hit = 1;
+            break;
+        }
+    }
+    sk_rwlock_rdunlock(&st->lock);
+    return hit;
+}
+
+static void rcache_insert(ZkServer *srv, const char *path, uint64_t h, const char *data, size_t len) {
+    size_t plen = path ? strlen(path) : 999;
+    if (plen >= 128 || len >= ZK_SBO_DATA_CAP) return;
+    ZkCacheStripe *st = &srv->rcache[h & (ZK_CACHE_STRIPES - 1)];
+    sk_rwlock_wrlock(&st->lock);
+    int slot = -1;
+    for (int i = 0; i < ZK_CACHE_WAYS; ++i) {
+        if (st->ways[i].valid && st->ways[i].hash == h && strcmp(st->ways[i].path, path) == 0) {
+            slot = i;
+            break;
+        }
+        if (!st->ways[i].valid && slot < 0) slot = i;
+    }
+    if (slot < 0) slot = (int)(st->rr++ % ZK_CACHE_WAYS);
+    ZkCacheEntry *e = &st->ways[slot];
+    e->valid = 1;
+    e->hash = h;
+    memcpy(e->path, path, plen + 1);
+    if (len > 0 && data) memcpy(e->data, data, len);
+    e->len = (uint16_t)len;
+    sk_rwlock_wrunlock(&st->lock);
+}
+
+static void rcache_invalidate_path(ZkServer *srv, const char *path) {
+    if (!path || strlen(path) >= 128) return;
+    uint64_t h = fnv1a_hash(path);
+    ZkCacheStripe *st = &srv->rcache[h & (ZK_CACHE_STRIPES - 1)];
+    sk_rwlock_wrlock(&st->lock);
+    for (int i = 0; i < ZK_CACHE_WAYS; ++i) {
+        if (st->ways[i].valid && st->ways[i].hash == h && strcmp(st->ways[i].path, path) == 0) {
+            st->ways[i].valid = 0;
+        }
+    }
+    sk_rwlock_wrunlock(&st->lock);
+}
+
+static void rcache_invalidate_all(ZkServer *srv) {
+    for (int s = 0; s < ZK_CACHE_STRIPES; ++s) {
+        sk_rwlock_wrlock(&srv->rcache[s].lock);
+        for (int i = 0; i < ZK_CACHE_WAYS; ++i) srv->rcache[s].ways[i].valid = 0;
+        sk_rwlock_wrunlock(&srv->rcache[s].lock);
+    }
 }
 
 static int path_map_rehash(ZkServer *srv, size_t new_cap) {
@@ -503,6 +583,55 @@ static void sweep_expired_ttl_nodes(ZkServer *srv, uint64_t now_ms) {
     }
 }
 
+/* WAL format: [8B zxid][1B op][1B mode][8B ttl_ms][2B path_len][4B data_len][4B crc32][path][data] */
+#define ZK_WAL_HDR_SIZE 28U
+
+static void wal_put_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void wal_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static void wal_put_u64(uint8_t *p, uint64_t v) {
+    for (int i = 7; i >= 0; --i) { p[i] = (uint8_t)v; v >>= 8; }
+}
+static uint16_t wal_get_u16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static uint32_t wal_get_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint64_t wal_get_u64(const uint8_t *p) {
+    uint64_t v = 0; for (int i = 0; i < 8; ++i) v = (v << 8) | p[i]; return v;
+}
+
+static void zk_wal_append_locked(ZkServer *srv, uint8_t op, uint8_t mode, uint64_t ttl_ms,
+                                 const char *path, const char *data, uint32_t dlen) {
+    if (!srv->wal_file || !path) return;
+    uint16_t plen = (uint16_t)strlen(path);
+    size_t body_len = 1 + 1 + 8 + 2 + 4 + plen + dlen;
+    uint8_t *buf = (uint8_t *)malloc(8 + 4 + body_len);
+    if (!buf) return;
+
+    uint64_t zxid = ++srv->next_zxid;
+    wal_put_u64(buf, zxid);
+    uint8_t *body = buf + 8;
+    body[0] = op;
+    body[1] = mode;
+    wal_put_u64(body + 2, ttl_ms);
+    wal_put_u16(body + 10, plen);
+    wal_put_u32(body + 12, dlen);
+    memcpy(body + 16, path, plen);
+    if (dlen > 0 && data) memcpy(body + 16 + plen, data, dlen);
+
+    uint32_t crc = sk_crc32(body, 16 + plen + dlen);
+    /* Layout on disk: [8B zxid][1B op][1B mode][8B ttl_ms][2B plen][4B dlen][4B crc][path][data] */
+    uint8_t hdr[ZK_WAL_HDR_SIZE];
+    memcpy(hdr, buf, 24);
+    wal_put_u32(hdr + 24, crc);
+    fwrite(hdr, 1, ZK_WAL_HDR_SIZE, srv->wal_file);
+    if (plen > 0) fwrite(path, 1, plen, srv->wal_file);
+    if (dlen > 0 && data) fwrite(data, 1, dlen, srv->wal_file);
+    fflush(srv->wal_file);
+    free(buf);
+}
+
 static int split_parent_leaf(const char *path, char *parent_out, size_t pcap, char *leaf_out, size_t lcap) {
     if (!path || path[0] != '/' || strcmp(path, "/") == 0) return -1;
     const char *slash = strrchr(path, '/');
@@ -557,6 +686,16 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
         uint8_t watch = 0;
         proto_get_u8(req, &watch);
         if (!watch) {
+            if (op == ZK_OP_GET) {
+                char stack_copy[ZK_SBO_DATA_CAP];
+                size_t len = 0;
+                uint64_t h = fnv1a_hash(path);
+                if (rcache_lookup(srv, path, h, stack_copy, &len)) {
+                    free(path);
+                    send_zk_response(conn, req_id, ZK_OK, stack_copy, len);
+                    return;
+                }
+            }
             sk_rwlock_rdlock(&srv->rwlock);
             ZNode *n = znode_find(srv, path);
             if (!n) {
@@ -583,6 +722,9 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
                     if (heap_copy) memcpy(heap_copy, src, len);
                 }
                 sk_rwlock_rdunlock(&srv->rwlock);
+                if (len < ZK_SBO_DATA_CAP) {
+                    rcache_insert(srv, path, fnv1a_hash(path), stack_copy, len);
+                }
                 free(path);
                 send_zk_response(conn, req_id, ZK_OK, heap_copy ? heap_copy : stack_copy, len);
                 free(heap_copy);
@@ -656,6 +798,9 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
         }
         ZNode *created = znode_create(srv, leaf, path, data, dlen, mode, ttl_ms,
                                       mode == ZK_MODE_EPHEMERAL ? conn->fd : SK_INVALID_SOCKET, parent);
+        if (created && mode != ZK_MODE_EPHEMERAL) {
+            zk_wal_append_locked(srv, ZK_OP_CREATE, (uint8_t)mode, ttl_ms, path, data, dlen);
+        }
         free(data);
         if (!created) {
             sk_rwlock_wrunlock(&srv->rwlock);
@@ -699,6 +844,7 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
             if (!slash) break;
             p = slash + 1;
         }
+        if (curr) zk_wal_append_locked(srv, ZK_OP_CREATE_PATH, 0, 0, path, NULL, 0);
         sk_rwlock_wrunlock(&srv->rwlock);
         free(path);
         send_zk_response(conn, req_id, curr ? ZK_OK : ZK_ERR_INVALID, NULL, 0);
@@ -761,6 +907,10 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
             return;
         }
         int set_rc = znode_set_payload(n, tmp, dlen);
+        if (set_rc == 0) {
+            zk_wal_append_locked(srv, ZK_OP_SET, 0, 0, path, tmp, dlen);
+            rcache_invalidate_path(srv, path);
+        }
         free(tmp);
         if (set_rc != 0) {
             sk_rwlock_wrunlock(&srv->rwlock);
@@ -790,6 +940,8 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
         trigger_watches(srv, curr, 0, ZK_EVT_NODE_DELETED, SK_INVALID_SOCKET);
         notify_persistent_watches(srv, path, ZK_EVT_NODE_DELETED);
         znode_free_tree(srv, curr);
+        zk_wal_append_locked(srv, ZK_OP_DELETE, 0, 0, path, NULL, 0);
+        rcache_invalidate_all(srv);
         trigger_watches(srv, parent, 1, ZK_EVT_CHILDREN_CHANGED, SK_INVALID_SOCKET);
         maybe_cleanup_container(srv, parent);
         sk_rwlock_wrunlock(&srv->rwlock);
@@ -871,6 +1023,8 @@ static void handle_zk_frame(ZkServer *srv, ZkClientConn *conn, ProtocolBuffer *r
             return;
         }
         znode_set_payload(cfg, tmp, dlen);
+        zk_wal_append_locked(srv, ZK_OP_RECONFIG, 0, 0, "/zookeeper/config", tmp, dlen);
+        rcache_invalidate_path(srv, "/zookeeper/config");
         free(tmp);
         cfg->last_modified_ms = sk_now_ms();
         trigger_watches(srv, cfg, 0, ZK_EVT_NODE_CHANGED, SK_INVALID_SOCKET);
@@ -934,6 +1088,7 @@ static void serve_zk_conn(ZkServer *srv, ZkClientConn *conn) {
     sk_rwlock_wrlock(&srv->rwlock);
     remove_watches_for_fd(srv, srv->root, dead);
     cleanup_ephemeral_recursive(srv, srv->root, dead);
+    rcache_invalidate_all(srv);
     sk_rwlock_wrunlock(&srv->rwlock);
 
     sk_mutex_lock(&srv->conn_lock);
@@ -972,6 +1127,7 @@ static void *zk_ttl_loop(void *arg) {
         if (srv->ttl_count > 0) {
             sk_rwlock_wrlock(&srv->rwlock);
             sweep_expired_ttl_nodes(srv, sk_now_ms());
+            rcache_invalidate_all(srv);
             sk_rwlock_wrunlock(&srv->rwlock);
         }
     }
@@ -1033,6 +1189,7 @@ ZkServer *zk_server_create(const char *host, uint16_t port) {
     srv->port = port;
     srv->listen_fd = SK_INVALID_SOCKET;
     sk_rwlock_init(&srv->rwlock);
+    for (int s = 0; s < ZK_CACHE_STRIPES; ++s) sk_rwlock_init(&srv->rcache[s].lock);
     sk_mutex_init(&srv->conn_lock);
     sk_mutex_init(&srv->q_lock);
     sk_cond_init(&srv->q_cond);
@@ -1053,6 +1210,97 @@ ZkServer *zk_server_create(const char *host, uint16_t port) {
                      ZK_MODE_PERSISTENT, 0, SK_INVALID_SOCKET, zk_sys);
     }
     return srv;
+}
+
+int zk_server_set_wal(ZkServer *srv, const char *wal_path) {
+    if (!srv || !wal_path || !wal_path[0]) return -1;
+    sk_rwlock_wrlock(&srv->rwlock);
+    if (srv->wal_file) {
+        fclose(srv->wal_file);
+        srv->wal_file = NULL;
+    }
+
+    FILE *rf = fopen(wal_path, "rb");
+    if (rf) {
+        uint8_t hdr[ZK_WAL_HDR_SIZE];
+        while (fread(hdr, 1, ZK_WAL_HDR_SIZE, rf) == ZK_WAL_HDR_SIZE) {
+            uint64_t zxid = wal_get_u64(hdr);
+            uint8_t op = hdr[8];
+            uint8_t mode = hdr[9];
+            uint64_t ttl_ms = wal_get_u64(hdr + 10);
+            uint16_t plen = wal_get_u16(hdr + 18);
+            uint32_t dlen = wal_get_u32(hdr + 20);
+            uint32_t expected_crc = wal_get_u32(hdr + 24);
+            if (plen == 0 || plen > 1024 || dlen > 1024 * 1024) break;
+
+            uint8_t *verify = (uint8_t *)malloc(16 + plen + dlen);
+            if (!verify) break;
+            memcpy(verify, hdr + 8, 16);
+            if (fread(verify + 16, 1, plen + dlen, rf) != (size_t)(plen + dlen)) {
+                free(verify);
+                break;
+            }
+            if (sk_crc32(verify, 16 + plen + dlen) != expected_crc) {
+                free(verify);
+                break;
+            }
+
+            char *path = (char *)malloc((size_t)plen + 1);
+            if (!path) { free(verify); break; }
+            memcpy(path, verify + 16, plen);
+            path[plen] = '\0';
+            const char *data = (const char *)(verify + 16 + plen);
+
+            if (op == ZK_OP_CREATE) {
+                char ppath[512], leaf[128];
+                if (split_parent_leaf(path, ppath, sizeof(ppath), leaf, sizeof(leaf)) == 0) {
+                    ZNode *parent = znode_find(srv, ppath);
+                    if (parent && !znode_find(srv, path)) {
+                        znode_create(srv, leaf, path, data, dlen, (ZkCreateMode)mode, ttl_ms, SK_INVALID_SOCKET, parent);
+                    }
+                }
+            } else if (op == ZK_OP_CREATE_PATH) {
+                char buf[512], acc[512] = "";
+                strncpy(buf, path, sizeof(buf) - 1);
+                buf[sizeof(buf) - 1] = '\0';
+                ZNode *curr = srv->root;
+                char *p = buf + 1;
+                while (*p && curr) {
+                    char *sl = strchr(p, '/');
+                    if (sl) *sl = '\0';
+                    if (*p) {
+                        strncat(acc, "/", sizeof(acc) - strlen(acc) - 1);
+                        strncat(acc, p, sizeof(acc) - strlen(acc) - 1);
+                        ZNode *ch = znode_find(srv, acc);
+                        if (!ch) ch = znode_create(srv, p, acc, "", 0, ZK_MODE_PERSISTENT, 0, SK_INVALID_SOCKET, curr);
+                        curr = ch;
+                    }
+                    if (!sl) break;
+                    p = sl + 1;
+                }
+            } else if (op == ZK_OP_SET) {
+                ZNode *n = znode_find(srv, path);
+                if (n) znode_set_payload(n, data, dlen);
+            } else if (op == ZK_OP_DELETE) {
+                ZNode *n = znode_find(srv, path);
+                if (n && n->parent) {
+                    unlink_from_parent(n->parent, n);
+                    znode_free_tree(srv, n);
+                }
+            } else if (op == ZK_OP_RECONFIG) {
+                ZNode *cfg = znode_find(srv, "/zookeeper/config");
+                if (cfg) znode_set_payload(cfg, data, dlen);
+            }
+            if (zxid > srv->next_zxid) srv->next_zxid = zxid;
+            free(path);
+            free(verify);
+        }
+        fclose(rf);
+    }
+
+    srv->wal_file = fopen(wal_path, "ab");
+    sk_rwlock_wrunlock(&srv->rwlock);
+    return srv->wal_file ? 0 : -1;
 }
 
 int zk_server_start(ZkServer *srv) {
@@ -1099,6 +1347,10 @@ void zk_server_stop(ZkServer *srv) {
 void zk_server_destroy(ZkServer *srv) {
     if (!srv) return;
     zk_server_stop(srv);
+    if (srv->wal_file) {
+        fclose(srv->wal_file);
+        srv->wal_file = NULL;
+    }
     znode_free_tree(srv, srv->root);
     ZNodeBlock *blk = srv->slab_blocks;
     while (blk) {
@@ -1114,6 +1366,7 @@ void zk_server_destroy(ZkServer *srv) {
         sk_mutex_destroy(&srv->conns[i].write_lock);
     }
     sk_rwlock_destroy(&srv->rwlock);
+    for (int s = 0; s < ZK_CACHE_STRIPES; ++s) sk_rwlock_destroy(&srv->rcache[s].lock);
     sk_mutex_destroy(&srv->conn_lock);
     sk_mutex_destroy(&srv->q_lock);
     sk_cond_destroy(&srv->q_cond);

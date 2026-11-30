@@ -320,3 +320,61 @@ FetchResult kafka_client_fetch(SimpleKafkaClient *c, const char *topic, int32_t 
     }
     return empty;
 }
+
+JoinGroupResult kafka_client_join_group(SimpleKafkaClient *c, const char *group_id,
+                                        const char *member_id, const char *topic) {
+    JoinGroupResult empty = {NULL, 0, -1, NULL};
+    if (!c || !group_id || !member_id || !topic) return empty;
+    ProtocolBuffer req = encodeJoinGroupRequest(group_id, member_id, topic);
+    ProtocolBuffer resp;
+    int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
+    freeProtocolBuffer(&req);
+    if (!got) return empty;
+    JoinGroupResult jr = decodeJoinGroupResponse(&resp);
+    freeProtocolBuffer(&resp);
+    return jr;
+}
+
+int kafka_client_leave_group(SimpleKafkaClient *c, const char *group_id, const char *member_id) {
+    if (!c || !group_id || !member_id) return -1;
+    ProtocolBuffer req = encodeLeaveGroupRequest(group_id, member_id);
+    ProtocolBuffer resp;
+    int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
+    freeProtocolBuffer(&req);
+    if (!got) return -1;
+    StatusResult sr = decodeStatusResponse(&resp, SK_MSG_LEAVE_GROUP_RESP);
+    freeProtocolBuffer(&resp);
+    int rc = (sr.error_code == 0) ? 0 : -1;
+    freeStatusResult(&sr);
+    return rc;
+}
+
+int kafka_client_commit_offset(SimpleKafkaClient *c, const char *group_id, const char *topic,
+                               int32_t partition, int64_t offset) {
+    if (!c || !group_id || !topic) return -1;
+    ProtocolBuffer req = encodeCommitOffsetRequest(group_id, topic, partition, offset);
+    ProtocolBuffer resp;
+    int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
+    freeProtocolBuffer(&req);
+    if (!got) return -1;
+    StatusResult sr = decodeStatusResponse(&resp, SK_MSG_COMMIT_OFFSET_RESP);
+    freeProtocolBuffer(&resp);
+    int rc = (sr.error_code == 0) ? 0 : -1;
+    freeStatusResult(&sr);
+    return rc;
+}
+
+int64_t kafka_client_fetch_offset(SimpleKafkaClient *c, const char *group_id, const char *topic,
+                                  int32_t partition) {
+    if (!c || !group_id || !topic) return -1;
+    ProtocolBuffer req = encodeFetchOffsetRequest(group_id, topic, partition);
+    ProtocolBuffer resp;
+    int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
+    freeProtocolBuffer(&req);
+    if (!got) return -1;
+    FetchOffsetResult fr = decodeFetchOffsetResponse(&resp);
+    freeProtocolBuffer(&resp);
+    int64_t off = (fr.error_code == 0) ? fr.offset : -1;
+    freeFetchOffsetResult(&fr);
+    return off;
+}

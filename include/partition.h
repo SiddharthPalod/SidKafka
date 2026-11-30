@@ -15,6 +15,7 @@ typedef struct {
     uint64_t log_bytes;
     uint64_t index_bytes;
     uint64_t last_indexed_pos;
+    uint64_t last_append_ms;
     int tiered;
     char log_path[512];
     char index_path[512];
@@ -24,6 +25,8 @@ typedef struct {
     uint32_t max_segment_bytes;
     uint32_t index_interval_bytes;
     int fsync_on_append;
+    uint64_t retention_ms;    /* 0 = unlimited time retention */
+    uint64_t retention_bytes; /* 0 = unlimited size retention */
     TieredStorage *tiered_storage;
     uint32_t local_retention_segments; /* 0 = keep all local */
     char tier_namespace[256];
@@ -57,9 +60,14 @@ int64_t partition_append_at(Partition *p, uint64_t expected_offset, const uint8_
 /* Caller must free returned messages via partition_free_messages(). */
 int partition_read(Partition *p, uint64_t offset, uint32_t max_bytes,
                    FetchMessage **out_msgs, uint32_t *out_count);
+/* Zero-copy sendfile() fetch directly from .log segment files to socket. */
+int partition_sendfile_fetch(Partition *p, uint64_t offset, uint32_t max_bytes, sk_socket_t sock);
 void partition_free_messages(FetchMessage *msgs, uint32_t count);
 
+int partition_enforce_retention(Partition *p);
 uint64_t partition_next_offset(Partition *p);
+uint64_t partition_base_offset(Partition *p);
+uint64_t partition_total_bytes(Partition *p);
 size_t partition_segment_count(Partition *p);
 size_t partition_tiered_segment_count(Partition *p);
 

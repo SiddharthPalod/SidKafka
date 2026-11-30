@@ -532,6 +532,92 @@ int zk_get_data(ZkClient *c, const char *path, char **out_data) {
     return -1;
 }
 
+int zk_get_data_batch(ZkClient *c, const char **paths, char **out_values, size_t count) {
+    if (!c || !c->connected || !paths || !out_values) return -1;
+    for (size_t i = 0; i < count; ++i) out_values[i] = NULL;
+
+    size_t done = 0;
+    while (done < count) {
+        size_t chunk = (count - done) > 32 ? 32 : (count - done);
+        int slots[32];
+        uint32_t rids[32];
+
+        sk_mutex_lock(&c->resp_lock);
+        for (size_t i = 0; i < chunk; ++i) {
+            int sidx = -1;
+            uint64_t dl = sk_now_ms() + 5000;
+            while (c->running) {
+                for (int s = 0; s < ZK_MAX_INFLIGHT; ++s) {
+                    if (!c->pending[s].in_use) { sidx = s; break; }
+                }
+                if (sidx >= 0) break;
+                uint64_t now = sk_now_ms();
+                if (now >= dl) break;
+                sk_cond_timedwait(&c->slot_free_cond, &c->resp_lock, (uint32_t)(dl - now));
+            }
+            if (sidx < 0) {
+                for (size_t k = 0; k < i; ++k) c->pending[slots[k]].in_use = 0;
+                sk_cond_broadcast(&c->slot_free_cond);
+                sk_mutex_unlock(&c->resp_lock);
+                return -1;
+            }
+            PendingReq *slot = &c->pending[sidx];
+            slot->in_use = 1;
+            slot->ready = 0;
+            slot->req_id = c->next_req_id++;
+            slot->status = ZK_ERR_INVALID;
+            free(slot->data);
+            slot->data = NULL;
+            slot->len = 0;
+            slots[i] = sidx;
+            rids[i] = slot->req_id;
+        }
+        sk_mutex_unlock(&c->resp_lock);
+
+        sk_mutex_lock(&c->send_lock);
+        int send_ok = 1;
+        for (size_t i = 0; i < chunk; ++i) {
+            ProtocolBuffer b;
+            proto_buf_init(&b);
+            proto_put_u8(&b, ZK_OP_GET);
+            proto_put_u32(&b, rids[i]);
+            proto_put_string(&b, paths[done + i]);
+            proto_put_u8(&b, 0);
+            if (proto_send_frame(c->sock, &b) != 0) send_ok = 0;
+            freeProtocolBuffer(&b);
+            if (!send_ok) break;
+        }
+        sk_mutex_unlock(&c->send_lock);
+
+        sk_mutex_lock(&c->resp_lock);
+        int ok = send_ok;
+        uint64_t dl = sk_now_ms() + 5000;
+        for (size_t i = 0; i < chunk; ++i) {
+            PendingReq *slot = &c->pending[slots[i]];
+            while (ok && !slot->ready && c->running) {
+                uint64_t now = sk_now_ms();
+                if (now >= dl) break;
+                sk_cond_timedwait(&slot->cond, &c->resp_lock, (uint32_t)(dl - now));
+            }
+            if (slot->ready && slot->status == ZK_OK) {
+                out_values[done + i] = slot->data ? (char *)slot->data : (char *)calloc(1, 1);
+                slot->data = NULL;
+            } else {
+                free(slot->data);
+                slot->data = NULL;
+                ok = 0;
+            }
+            slot->len = 0;
+            slot->in_use = 0;
+        }
+        sk_cond_broadcast(&c->slot_free_cond);
+        sk_mutex_unlock(&c->resp_lock);
+        if (!ok) return -1;
+        done += chunk;
+    }
+    return 0;
+}
+
 int zk_set_data(ZkClient *c, const char *path, const char *data) {
     if (!c || !path) return -1;
     uint32_t rid = alloc_req_id(c);
