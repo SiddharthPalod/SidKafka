@@ -1,0 +1,176 @@
+# SidKafka
+
+A from-scratch, low-bloat C11 implementation of **Apache Kafka** and **Apache ZooKeeper** featuring both classical ZooKeeper-coordinated mode and modern **KRaft (Kafka Raft)** + **Tiered Storage** architectures.
+
+---
+
+## Architecture & Design Choices
+
+### 1. Dual Metadata Mode: Classical ZooKeeper vs. Modern KRaft
+- **Classical ZooKeeper Mode (`BROKER_MODE_ZOOKEEPER`)**:
+  - Uses an embedded from-scratch TCP ZooKeeper server ([Zookeeper.c](sidkafka/broker/Zookeeper.c)) and async watch client ([Zookeeper_Client.c](sidkafka/broker/Zookeeper_Client.c)).
+  - Brokers register ephemerally under `/brokers/ids/<id>`, elect a controller via `/controller`, watch `/brokers/ids` for broker failures, and rebalance partition leaders automatically.
+- **Modern KRaft Mode (`BROKER_MODE_KRAFT`)**:
+  - Removes the external ZooKeeper dependency using an internal Raft consensus log ([KRaft.c](sidkafka/broker/KRaft.c)).
+  - Supports `KRAFT_FOLLOWER`, `KRAFT_CANDIDATE`, and `KRAFT_LEADER` roles, randomized election timeouts, heartbeats, and majority-quorum metadata commits (`TOPIC_CREATE`, `PART_STATE`) multiplexed over the broker's TCP port.
+
+### 2. Segmented Append-Only Log & Tiered Storage
+- **Segmented Log + Sparse Index ([Partition.c](sidkafka/broker/Partition.c))**:
+  - Each partition writes sequentially to 20-digit zero-padded `.log` segments (with 16-byte record headers containing offset, payload length, and IEEE 802.3 CRC32) paired with `.index` sparse index files (16-byte `offset + position` entries).
+  - Lookups use $O(\log S)$ segment binary search + $O(\log I)$ sparse index binary search, protected by `sk_rwlock_t` for concurrent readers and exclusive writers.
+  - Startup recovery validates record CRCs and safely ignores torn tails.
+- **Disaggregated / Tiered Object Storage ([TieredStorage.c](sidkafka/broker/TieredStorage.c))**:
+  - When `local_retention_segments` is configured, retired cold segments are offloaded to `TieredStorage` and deleted from local hot disk while `partition_read` transparently replays across both tiered and hot segments.
+
+### 3. Binary Wire Protocol & C Optimizations
+- **Small Buffer Optimization (SBO) ([Protocol.c](sidkafka/broker/Protocol.c))**:
+  - `ProtocolBuffer` embeds a 512-byte inline stack buffer (`SK_PROTO_INLINE_CAP`), avoiding `malloc`/`free` on typical RPCs and only promoting to heap when payloads exceed 512 bytes.
+  - All TCP frames use big-endian 4-byte length-prefixed framing (`proto_send_frame` / `proto_recv_frame`).
+- **Keep-Alive Connection Pooling & Batching ([SimpleKafkaClient.c](sidkafka/client/SimpleKafkaClient.c))**:
+  - `SimpleKafkaClient` caches persistent `TCP_NODELAY` sockets per broker and supports `kafka_client_send_batch` (`SK_MSG_PRODUCE_BATCH`) to amortize RPC round-trips.
+- **Live Broker Observability ([metrics.c](sidkafka/common/metrics.c))**:
+  - Tracks total/per-RPC counts, bytes/messages produced & fetched, RPS, and power-of-2 microsecond latency histogram percentiles (`p50`, `p95`, `p99`, `min`, `max`).
+
+### 4. Modern ZooKeeper (3.5–3.6+) & Performance Optimizations
+- **Dynamic Reconfiguration (3.5+)**: Zero-downtime `/zookeeper/config` updates via `zk_reconfig` / `zk_get_config` without restarting the server.
+- **Container & TTL ZNodes (3.5–3.6+)**: `ZK_MODE_CONTAINER` auto-deletes when its last child is removed; `ZK_MODE_TTL` auto-expires idle znodes via a dedicated reaper thread.
+- **Persistent & Recursive Watches (3.6+)**: `zk_add_watch` with `ZK_WATCH_PERSISTENT` / `ZK_WATCH_PERSISTENT_RECURSIVE` stays armed across mutations and subtree descendants.
+- **Local Sessions**: Lightweight `zk_client_create_local` + `zk_ping` heartbeats.
+- **C Engine Optimizations**:
+  - 64-slot pipelined `PendingReq` table in `ZkClient`
+  - 8-thread worker pool + `sk_rwlock_t` shared-read fast path in `ZkServer`
+  - $O(1)$ open-addressed FNV-1a path hash index (`PathMapBucket`)
+  - 64-byte SBO inline `ZNode` payload + 256-node slab allocator
+
+---
+
+## Classical vs. Modern Kafka Summary
+
+- **Metadata Management**: Classical Kafka relies on external Apache ZooKeeper; modern Kafka uses internal KRaft (Kafka Raft) consensus.
+- **Infrastructure & Deployment**: Classical setups target dedicated VMs/bare-metal; modern cloud-native deployments target Kubernetes, managed/serverless platforms, and disaggregated storage.
+- **Storage & Scaling**: Classical setups tightly couple compute and local disk; modern setups offload cold segments to tiered/object storage for elastic scaling and lower cost.
+- **Ecosystem & Role**: Both rely on partitioned, append-only logs, pull-based consumers, and replayable event streams, with modern pipelines emphasizing cloud elasticity and real-time data/AI workloads.
+
+---
+
+## Repository Layout
+
+```text
+SidKafka/
+├── README.md
+├── CMakeLists.txt
+├── include/          # Public C headers (platform, protocol, partition, kraft, zookeeper, client, metrics)
+├── common/           # Cross-platform sockets/threads/FS (platform.c) and metrics (metrics.c)
+├── broker/           # BrokerInfo, Protocol, Partition, TieredStorage, KRaft, Zookeeper, Zookeeper_Client, SimpleKafkaBroker
+├── client/           # SimpleKafkaClient, Producer, Consumer
+├── src/main.c        # Server (--server) and demo (--demo) entry point
+├── src/live_client.c # Standalone async gibberish producer + consumer client
+└── test/             # Unit, integration, and benchmark suites (test_*.c, bench_kafka.c, test.md)
+```
+
+---
+
+## Prerequisites & Setup
+
+- **CMake** `>= 3.13`
+- **C11 Compiler**:
+  - **Windows**: Visual Studio 2022 (MSVC) — links against `ws2_32`
+  - **Linux / macOS**: GCC or Clang + `pthreads`
+
+### Build (Windows — MSVC)
+
+```powershell
+cmake -B build -S . -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+### Build (Linux / macOS)
+
+```sh
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+---
+
+## How to Run
+
+### 1. Run a Live Persistent Server + Async Gibberish Client (2 Terminals)
+Start the long-running SidKafka server (stays online until `Ctrl+C`, prints live metrics every 3s):
+
+```powershell
+# Terminal 1 (Windows)
+.\build\Release\kafka.exe --server --port 9092 --zk-port 2181
+
+# Terminal 1 (Linux / macOS)
+./build/kafka --server --port 9092 --zk-port 2181
+```
+
+In a second terminal, connect the standalone async client (`--count 0` streams random gibberish continuously until `Ctrl+C`):
+
+```powershell
+# Terminal 2 (Windows)
+.\build\Release\live_client.exe --port 9092 --count 0 --interval-ms 150
+
+# Terminal 2 (Linux / macOS)
+./build/live_client --port 9092 --count 0 --interval-ms 150
+```
+
+You can also run producer and consumer in **separate terminals** to verify persistence and replay from any offset:
+
+```powershell
+# Producer only (Windows)
+.\build\Release\live_client.exe --port 9092 --produce-only --count 10
+
+# Separate Consumer / Fetcher only (replays from offset 0 and tails live)
+.\build\Release\live_client.exe --port 9092 --consume-only --from-offset 0
+
+# Inspect cluster brokers, topics, partitions, leaders, and replicas
+.\build\Release\live_client.exe --port 9092 --metadata
+```
+
+### 2. Run the Quick Cluster Demo
+Starts an embedded ZooKeeper server and a 3-broker cluster, creates an `orders` topic (3 partitions, replication factor 2), produces 6 messages, and consumes them back:
+
+```powershell
+# Windows
+.\build\Release\kafka.exe --demo
+
+# Linux / macOS
+./build/kafka --demo
+```
+
+### 3. Run the Full Test Suite (`ctest`)
+Runs all 5 unit & integration suites (`test_protocol`, `test_partition`, `test_zookeeper`, `test_cluster`, `test_modern_kafka`):
+
+```powershell
+# Windows
+ctest --test-dir build -C Release --output-on-failure
+
+# Linux / macOS
+ctest --test-dir build --output-on-failure
+```
+
+### 4. Run Benchmarks (vs. 2011 Kafka Paper, 2010 ZK Paper, & Modern Kafka OMB)
+
+```powershell
+# Windows
+.\build\Release\bench_kafka.exe
+
+# Linux / macOS
+./build/bench_kafka
+```
+
+---
+
+## Benchmark Highlights (Windows Release Build)
+
+| Workload | SidKafka / SidZK | Paper Baseline | Ratio |
+| --- | ---: | ---: | ---: |
+| **Kafka Storage Write (200B)** | 95,478 msg/s | 50,000 msg/s (NetDB 2011) | 1.91x |
+| **Kafka Storage Read (64KB)** | 202,823 msg/s | 22,000 msg/s (NetDB 2011) | 9.22x |
+| **Kafka 1-Broker Produce (batch 50)** | 77,399 msg/s | 50,000 msg/s (NetDB 2011) | 1.55x |
+| **Kafka 1-Broker Consume (pull)** | 174,391 msg/s | 22,000 msg/s (NetDB 2011) | 7.93x |
+| **Kafka 3-Broker Multi-Client Cons (`rf=2`)** | 215,404 msg/s | 250,000 msg/s (Modern OMB) | 0.86x |
+| **ZK 8-Client Write (`CREATE`)** | 16,237 ops/s | 20,000 ops/s (USENIX 2010) | 0.81x |
+| **ZK 8-Client Read (`GET`)** | 15,566 ops/s | 80,000 ops/s (USENIX 2010) | 0.19x |
