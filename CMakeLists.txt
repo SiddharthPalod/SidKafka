@@ -4,6 +4,7 @@ project(sidkafka C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 add_library(sidkafka_core STATIC
     common/platform.c
@@ -22,14 +23,35 @@ add_library(sidkafka_core STATIC
     client/Streams.c
 )
 
+add_library(sidkafka SHARED
+    common/platform.c
+    common/metrics.c
+    broker/BrokerInfo.c
+    broker/Protocol.c
+    broker/TieredStorage.c
+    broker/Partition.c
+    broker/KRaft.c
+    broker/Zookeeper.c
+    broker/Zookeeper_Client.c
+    broker/SimpleKafkaBroker.c
+    client/SimpleKafkaClient.c
+    client/Producer.c
+    client/Consumer.c
+    client/Streams.c
+)
+
 target_include_directories(sidkafka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sidkafka PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(WIN32)
     target_link_libraries(sidkafka_core PUBLIC ws2_32 mswsock)
     target_compile_definitions(sidkafka_core PUBLIC _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(sidkafka PUBLIC ws2_32 mswsock)
+    target_compile_definitions(sidkafka PUBLIC _CRT_SECURE_NO_WARNINGS)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(sidkafka_core PUBLIC Threads::Threads)
+    target_link_libraries(sidkafka PUBLIC Threads::Threads)
 endif()
 
 if(MSVC)

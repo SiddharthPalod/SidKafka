@@ -97,6 +97,31 @@ cmake --build build -j
 
 ## How to Run
 
+### 0. Zero-Config Server & Drop-In Wrappers (Connect Like MySQL)
+
+Start a single-node **KRaft** broker with zero ZooKeeper configuration:
+
+```powershell
+# Start server (binds 0.0.0.0:9092 in KRaft mode, data in ~/.sidkafka/data)
+.\build\Release\kafka.exe start
+
+# Optional flags (or SIDKAFKA_BIND, SIDKAFKA_ADVERTISE_HOST, SIDKAFKA_PORT, SIDKAFKA_MODE, SIDKAFKA_TOKEN, SIDKAFKA_DATA_DIR)
+.\build\Release\kafka.exe start --bind 0.0.0.0 --port 9092 --mode kraft --token mysecret --data-dir ./my_kafka
+
+# Healthcheck & version
+.\build\Release\kafka.exe healthcheck --addr 127.0.0.1:9092
+.\build\Release\kafka.exe version
+```
+
+CMake also builds the shared library `sidkafka.dll` / `libsidkafka.so` exporting `include/client.h`.
+
+**Single-File Drop-In Wrappers** (zero external dependencies; copy directly into any project):
+- **Python** (`clients/python/sidkafka/client.py`, plus `sidkafka-cli` in `cli.py`): `SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
+- **Node.js / TypeScript** (`clients/node/index.js`, `index.d.ts`): `await SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
+- **C / C++** (`clients/c/sidkafka_wrapper.h`): `#define SIDKAFKA_IMPLEMENTATION` + `#include "sidkafka_wrapper.h"` (`skw_connect`, `skw_create_topic`, `skw_produce`, `skw_fetch_one`)
+- **Java** (`clients/java/SidKafkaClient.java`): `SidKafkaClient.connect("sidkafka://[token@]host:9092/namespace")`
+- **Go** (`clients/go/sidkafka.go`): `sidkafka.Connect("sidkafka://[token@]host:9092/namespace")`
+
 ### 1. Run a Live Persistent Server + Async Gibberish Client (2 Terminals)
 Start the long-running SidKafka server (stays online until `Ctrl+C`, prints live metrics every 3s):
 

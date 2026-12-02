@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define SIDKAFKA_VERSION "0.1.0"
+
 static volatile int g_keep_running = 1;
 
 static void on_sigint(int sig) {
@@ -15,50 +17,140 @@ static void on_sigint(int sig) {
     g_keep_running = 0;
 }
 
-static int run_server(uint16_t port, uint16_t zk_port, const char *topic, int partitions,
-                      const char *data_dir, uint64_t retention_ms, uint64_t retention_bytes) {
+#ifdef _WIN32
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_keep_running = 0;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+
+static void install_signal_handlers(void) {
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
     signal(SIGINT, on_sigint);
     signal(SIGTERM, on_sigint);
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+#endif
+}
 
-    printf("Starting SidKafka Server (port=%u, zk_port=%u, data=%s, retention_ms=%llu, retention_bytes=%llu)...\n",
-           (unsigned)port, (unsigned)zk_port, data_dir,
-           (unsigned long long)retention_ms, (unsigned long long)retention_bytes);
+static const char *env_or_default(const char *name, const char *def) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0') ? v : def;
+}
 
-    ZkServer *zk = zk_server_create("127.0.0.1", zk_port);
-    if (!zk) {
-        fprintf(stderr, "Failed to create ZooKeeper\n");
-        return 1;
-    }
-    sk_mkdir_p(data_dir);
-    char zk_wal[512];
-    snprintf(zk_wal, sizeof(zk_wal), "%s/zk.wal", data_dir);
-    zk_server_set_wal(zk, zk_wal);
-    if (zk_server_start(zk) != 0) {
-        fprintf(stderr, "Failed to start ZooKeeper on port %u\n", (unsigned)zk_port);
-        zk_server_destroy(zk);
-        return 1;
-    }
-
-    BrokerConfig cfg = broker_default_config(1, "127.0.0.1", port, "127.0.0.1", zk_server_port(zk), data_dir);
-    cfg.partition_config.retention_ms = retention_ms;
-    cfg.partition_config.retention_bytes = retention_bytes;
-    SimpleKafkaBroker *broker = broker_create(&cfg);
-    if (!broker || broker_start(broker) != 0) {
-        fprintf(stderr, "Failed to start Kafka broker on port %u\n", (unsigned)port);
-        zk_server_destroy(zk);
-        return 1;
-    }
-
-    SimpleKafkaClient *admin = kafka_client_create("127.0.0.1", broker_port(broker));
-    if (admin && kafka_client_initialize(admin) == 0) {
-        if (kafka_client_create_topic(admin, topic, partitions, 1) == 0) {
-            printf("Created topic '%s' with %d partitions.\n", topic, partitions);
+static int run_healthcheck(const char *addr) {
+    char host[128] = "127.0.0.1";
+    uint16_t port = 9092;
+    if (addr && addr[0] != '\0') {
+        const char *colon = strrchr(addr, ':');
+        if (colon && colon > addr) {
+            size_t hlen = (size_t)(colon - addr);
+            if (hlen >= sizeof(host)) hlen = sizeof(host) - 1;
+            memcpy(host, addr, hlen);
+            host[hlen] = '\0';
+            port = (uint16_t)atoi(colon + 1);
+        } else {
+            snprintf(host, sizeof(host), "%s", addr);
         }
     }
-    kafka_client_destroy(admin);
+    sk_socket_t s = sk_tcp_connect(host, port, 2000);
+    if (s == SK_INVALID_SOCKET) {
+        fprintf(stderr, "unhealthy: cannot connect to %s:%u\n", host, (unsigned)port);
+        return 1;
+    }
+    sk_socket_close(s);
+    printf("healthy\n");
+    return 0;
+}
 
-    printf("SidKafka is LIVE on 127.0.0.1:%u (ZooKeeper on 127.0.0.1:%u). Press Ctrl+C to stop.\n",
-           (unsigned)broker_port(broker), (unsigned)zk_server_port(zk));
+static int run_server(const char *bind_host, const char *adv_host, uint16_t port, uint16_t zk_port,
+                      const char *mode_str, const char *token, const char *topic, int partitions,
+                      const char *data_dir, uint64_t retention_ms, uint64_t retention_bytes) {
+    install_signal_handlers();
+
+    int use_kraft = (mode_str && strcmp(mode_str, "zk") == 0) ? 0 : 1;
+    const char *effective_adv = (adv_host && adv_host[0])
+                                    ? adv_host
+                                    : (strcmp(bind_host, "0.0.0.0") == 0 ? "127.0.0.1" : bind_host);
+
+    printf("Starting SidKafka Server (mode=%s, bind=%s:%u, advertise=%s:%u, data=%s)...\n",
+           use_kraft ? "kraft" : "zk", bind_host, (unsigned)port, effective_adv, (unsigned)port, data_dir);
+
+    sk_mkdir_p(data_dir);
+    ZkServer *zk = NULL;
+    BrokerConfig cfg;
+
+    if (use_kraft) {
+        KRaftPeer self_peer;
+        memset(&self_peer, 0, sizeof(self_peer));
+        self_peer.id = 1;
+        snprintf(self_peer.host, sizeof(self_peer.host), "%s", effective_adv);
+        self_peer.port = port;
+        cfg = broker_kraft_config(1, bind_host, port, &self_peer, 1, data_dir);
+    } else {
+        zk = zk_server_create(bind_host, zk_port);
+        if (!zk) {
+            fprintf(stderr, "Failed to create ZooKeeper\n");
+            return 1;
+        }
+        char zk_wal[512];
+        snprintf(zk_wal, sizeof(zk_wal), "%s/zk.wal", data_dir);
+        zk_server_set_wal(zk, zk_wal);
+        if (zk_server_start(zk) != 0) {
+            fprintf(stderr, "Failed to start ZooKeeper on %s:%u\n", bind_host, (unsigned)zk_port);
+            zk_server_destroy(zk);
+            return 1;
+        }
+        cfg = broker_default_config(1, bind_host, port, effective_adv, zk_server_port(zk), data_dir);
+    }
+
+    snprintf(cfg.advertise_host, sizeof(cfg.advertise_host), "%s", effective_adv);
+    if (token && token[0]) {
+        snprintf(cfg.auth_token, sizeof(cfg.auth_token), "%s", token);
+    }
+    cfg.partition_config.retention_ms = retention_ms;
+    cfg.partition_config.retention_bytes = retention_bytes;
+
+    SimpleKafkaBroker *broker = broker_create(&cfg);
+    if (!broker || broker_start(broker) != 0) {
+        fprintf(stderr, "Failed to start Kafka broker on %s:%u\n", bind_host, (unsigned)port);
+        if (zk) zk_server_destroy(zk);
+        return 1;
+    }
+
+    /* Wait briefly for single-node KRaft controller election, then create default topic if needed */
+    if (use_kraft) {
+        for (int w = 0; w < 40 && !broker_is_controller(broker); ++w) {
+            sk_sleep_ms(50);
+        }
+    }
+    if (!token || !token[0]) {
+        SimpleKafkaClient *admin = kafka_client_create(effective_adv, broker_port(broker));
+        if (admin && kafka_client_initialize(admin) == 0) {
+            if (kafka_client_create_topic(admin, topic, partitions, 1) == 0) {
+                printf("Created topic '%s' with %d partitions.\n", topic, partitions);
+            }
+        }
+        kafka_client_destroy(admin);
+    }
+
+    printf("SidKafka is LIVE on %s:%u (mode=%s%s). Press Ctrl+C to stop.\n",
+           bind_host, (unsigned)broker_port(broker), use_kraft ? "kraft" : "zk",
+           (token && token[0]) ? ", auth=enabled" : "");
 
     uint64_t t0 = sk_now_us();
     uint64_t last_reqs = 0;
@@ -81,7 +173,7 @@ static int run_server(uint16_t port, uint16_t zk_port, const char *topic, int pa
 
     printf("\nShutting down SidKafka server...\n");
     broker_destroy(broker);
-    zk_server_destroy(zk);
+    if (zk) zk_server_destroy(zk);
     printf("Server stopped cleanly.\n");
     return 0;
 }
@@ -157,16 +249,55 @@ int main(int argc, char *argv[]) {
     }
 
     int is_server = 0;
-    uint16_t port = 9092;
-    uint16_t zk_port = 2181;
-    const char *topic = "live-stream";
-    int partitions = 3;
-    const char *data_dir = "server_data";
+    int start_idx = 1;
+    char default_data_dir[512];
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    if (home && home[0]) {
+        snprintf(default_data_dir, sizeof(default_data_dir), "%s/.sidkafka/data", home);
+    } else {
+        snprintf(default_data_dir, sizeof(default_data_dir), "server_data");
+    }
+
+    if (argc > 1) {
+        if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0) {
+            printf("sidkafka %s\n", SIDKAFKA_VERSION);
+            sk_net_cleanup();
+            return 0;
+        } else if (strcmp(argv[1], "healthcheck") == 0) {
+            const char *addr = "127.0.0.1:9092";
+            for (int i = 2; i < argc; ++i) {
+                if (strcmp(argv[i], "--addr") == 0 && i + 1 < argc) addr = argv[++i];
+            }
+            int hrc = run_healthcheck(addr);
+            sk_net_cleanup();
+            return hrc;
+        } else if (strcmp(argv[1], "start") == 0) {
+            is_server = 1;
+            start_idx = 2;
+        }
+    }
+
+    const char *bind_host = env_or_default("SIDKAFKA_BIND", "0.0.0.0");
+    const char *adv_host = env_or_default("SIDKAFKA_ADVERTISE_HOST", "");
+    const char *mode_str = env_or_default("SIDKAFKA_MODE", "kraft");
+    const char *token = env_or_default("SIDKAFKA_TOKEN", "");
+    uint16_t port = (uint16_t)atoi(env_or_default("SIDKAFKA_PORT", "9092"));
+    uint16_t zk_port = (uint16_t)atoi(env_or_default("SIDKAFKA_ZK_PORT", "2181"));
+    const char *topic = env_or_default("SIDKAFKA_TOPIC", "live-stream");
+    int partitions = atoi(env_or_default("SIDKAFKA_PARTITIONS", "3"));
+    const char *data_dir = env_or_default("SIDKAFKA_DATA_DIR", is_server ? default_data_dir : "server_data");
     uint64_t retention_ms = 0;
     uint64_t retention_bytes = 0;
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = start_idx; i < argc; ++i) {
         if (strcmp(argv[i], "--server") == 0) is_server = 1;
+        else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) bind_host = argv[++i];
+        else if (strcmp(argv[i], "--advertise-host") == 0 && i + 1 < argc) adv_host = argv[++i];
+        else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode_str = argv[++i];
+        else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) token = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--zk-port") == 0 && i + 1 < argc) zk_port = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--topic") == 0 && i + 1 < argc) topic = argv[++i];
@@ -175,16 +306,18 @@ int main(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--retention-ms") == 0 && i + 1 < argc) retention_ms = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--retention-bytes") == 0 && i + 1 < argc) retention_bytes = strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("SidKafka C Engine\n"
-                   "  %s --server [--port 9092] [--zk-port 2181] [--topic live-stream] [--partitions 3] [--data-dir server_data] [--retention-ms 0] [--retention-bytes 0]\n"
+            printf("SidKafka C Engine v%s\n"
+                   "  %s start [--bind 0.0.0.0] [--advertise-host 127.0.0.1] [--port 9092] [--mode kraft|zk] [--token <secret>] [--data-dir <path>]\n"
+                   "  %s healthcheck [--addr 127.0.0.1:9092]\n"
+                   "  %s version\n"
                    "  %s --demo\n",
-                   argv[0], argv[0]);
+                   SIDKAFKA_VERSION, argv[0], argv[0], argv[0], argv[0]);
             sk_net_cleanup();
             return 0;
         }
     }
 
-    int rc = is_server ? run_server(port, zk_port, topic, partitions, data_dir, retention_ms, retention_bytes)
+    int rc = is_server ? run_server(bind_host, adv_host, port, zk_port, mode_str, token, topic, partitions, data_dir, retention_ms, retention_bytes)
                        : run_demo();
     sk_net_cleanup();
     return rc;

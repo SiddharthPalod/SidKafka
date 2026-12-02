@@ -18,6 +18,7 @@ typedef enum {
 typedef struct {
     int32_t broker_id;
     char host[128];
+    char advertise_host[128];
     uint16_t port;
     BrokerMetadataMode mode;
     char zk_host[128];
@@ -25,6 +26,7 @@ typedef struct {
     KRaftPeer kraft_peers[32];
     size_t kraft_peer_count;
     char data_dir[512];
+    char auth_token[128];
     PartitionConfig partition_config;
 } BrokerConfig;
 

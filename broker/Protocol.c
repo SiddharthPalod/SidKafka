@@ -266,6 +266,21 @@ ProtocolBuffer encodeFetchOffsetRequest(const char *group_id, const char *topic,
     return finish_buffer(b, ok);
 }
 
+ProtocolBuffer encodeApiVersionsRequest(void) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = proto_put_u8(&b, SK_MSG_API_VERSIONS);
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeAuthRequest(const char *token) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = proto_put_u8(&b, SK_MSG_AUTH) &&
+             proto_put_string(&b, token ? token : "");
+    return finish_buffer(b, ok);
+}
+
 /* Response encoders */
 ProtocolBuffer encodeProduceResponse(int64_t offset, int32_t error_code, const char *error_message) {
     ProtocolBuffer b;
@@ -330,6 +345,16 @@ ProtocolBuffer encodeStatusResponse(SkMsgType type, int32_t error_code, const ch
     int ok = proto_put_u8(&b, (uint8_t)type) &&
              proto_put_u32(&b, (uint32_t)error_code) &&
              proto_put_string(&b, error_message ? error_message : "");
+    return finish_buffer(b, ok);
+}
+
+ProtocolBuffer encodeApiVersionsResponse(uint16_t min_version, uint16_t max_version, uint8_t auth_required) {
+    ProtocolBuffer b;
+    proto_buf_init(&b);
+    int ok = proto_put_u8(&b, SK_MSG_API_VERSIONS_RESP) &&
+             proto_put_u16(&b, min_version) &&
+             proto_put_u16(&b, max_version) &&
+             proto_put_u8(&b, auth_required);
     return finish_buffer(b, ok);
 }
 

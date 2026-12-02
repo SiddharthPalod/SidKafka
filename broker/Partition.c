@@ -101,10 +101,14 @@ static void on_dir_entry(const char *name, void *ctx) {
 
 static int close_active_handles(Partition *p) {
     if (p->active_log) {
+        fflush(p->active_log);
+        sk_fsync_file(p->active_log);
         fclose(p->active_log);
         p->active_log = NULL;
     }
     if (p->active_index) {
+        fflush(p->active_index);
+        sk_fsync_file(p->active_index);
         fclose(p->active_index);
         p->active_index = NULL;
     }

@@ -49,3 +49,13 @@ bench_*_data/
 CMakeUserPresets.json
 .DS_Store
 Thumbs.db
+
+# Python / Node SDK artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+.eggs/
+.venv/
+node_modules/
+tmp_*/

@@ -1,0 +1,11 @@
+{
+  "name": "sidkafka",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js client for SidKafka",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -20,6 +20,8 @@ typedef enum {
     SK_MSG_LEAVE_GROUP = 0x09,
     SK_MSG_COMMIT_OFFSET = 0x0a,
     SK_MSG_FETCH_OFFSET = 0x0b,
+    SK_MSG_API_VERSIONS = 0x0c,
+    SK_MSG_AUTH = 0x0d,
     SK_MSG_PRODUCE_RESPONSE = 0x11,
     SK_MSG_FETCH_RESPONSE = 0x12,
     SK_MSG_METADATA_RESPONSE = 0x13,
@@ -30,6 +32,8 @@ typedef enum {
     SK_MSG_LEAVE_GROUP_RESP = 0x19,
     SK_MSG_COMMIT_OFFSET_RESP = 0x1a,
     SK_MSG_FETCH_OFFSET_RESP = 0x1b,
+    SK_MSG_API_VERSIONS_RESP = 0x1c,
+    SK_MSG_AUTH_RESP = 0x1d,
     SK_MSG_RAFT_VOTE_REQ = 0x21,
     SK_MSG_RAFT_VOTE_RESP = 0x22,
     SK_MSG_RAFT_APPEND_REQ = 0x23,
@@ -155,6 +159,8 @@ ProtocolBuffer encodeJoinGroupRequest(const char *group_id, const char *member_i
 ProtocolBuffer encodeLeaveGroupRequest(const char *group_id, const char *member_id);
 ProtocolBuffer encodeCommitOffsetRequest(const char *group_id, const char *topic, int32_t partition, int64_t offset);
 ProtocolBuffer encodeFetchOffsetRequest(const char *group_id, const char *topic, int32_t partition);
+ProtocolBuffer encodeApiVersionsRequest(void);
+ProtocolBuffer encodeAuthRequest(const char *token);
 
 /* Response encoders */
 ProtocolBuffer encodeProduceResponse(int64_t offset, int32_t error_code, const char *error_message);
@@ -163,6 +169,7 @@ ProtocolBuffer encodeMetadataResponse(const BrokerMetadata *brokers, uint32_t br
                                       const TopicMetadata *topics, uint32_t topic_count,
                                       int32_t error_code, const char *error_message);
 ProtocolBuffer encodeStatusResponse(SkMsgType type, int32_t error_code, const char *error_message);
+ProtocolBuffer encodeApiVersionsResponse(uint16_t min_version, uint16_t max_version, uint8_t auth_required);
 ProtocolBuffer encodeJoinGroupResponse(const int32_t *partitions, uint32_t count, int32_t error_code, const char *error_message);
 ProtocolBuffer encodeFetchOffsetResponse(int64_t offset, int32_t error_code, const char *error_message);
 ProtocolBuffer encodeErrorResponse(int32_t error_code, const char *error_message);

@@ -1330,8 +1330,27 @@ static void handle_topic_notification(SimpleKafkaBroker *b, sk_socket_t sock, Pr
     freeProtocolBuffer(&resp);
 }
 
+static const char *effective_advertise_host(const SimpleKafkaBroker *b) {
+    if (b->cfg.advertise_host[0] != '\0') return b->cfg.advertise_host;
+    if (strcmp(b->cfg.host, "0.0.0.0") == 0) return "127.0.0.1";
+    return b->cfg.host;
+}
+
+static int constant_time_streq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    size_t maxl = la > lb ? la : lb;
+    volatile unsigned char diff = (unsigned char)(la != lb);
+    for (size_t i = 0; i < maxl; ++i) {
+        unsigned char ca = (i < la) ? (unsigned char)a[i] : 0;
+        unsigned char cb = (i < lb) ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 static void serve_client_socket(SimpleKafkaBroker *b, sk_socket_t sock) {
     sk_socket_set_nodelay(sock, 1);
+    int authed = (b->cfg.auth_token[0] == '\0') ? 1 : 0;
     while (b->running) {
         sk_pollfd_t pfd;
         pfd.fd = sock;
@@ -1351,6 +1370,33 @@ static void serve_client_socket(SimpleKafkaBroker *b, sk_socket_t sock) {
         }
         uint64_t t0 = sk_now_us();
         size_t req_len = frame.length;
+
+        if (msg_type == SK_MSG_API_VERSIONS) {
+            ProtocolBuffer resp = encodeApiVersionsResponse(1, 1, (uint8_t)(b->cfg.auth_token[0] != '\0'));
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+            freeProtocolBuffer(&frame);
+            continue;
+        }
+
+        if (msg_type == SK_MSG_AUTH) {
+            char *tok = proto_get_string(&frame);
+            int ok = (b->cfg.auth_token[0] == '\0') || (tok && constant_time_streq(tok, b->cfg.auth_token));
+            free(tok);
+            if (ok) authed = 1;
+            ProtocolBuffer resp = encodeStatusResponse(SK_MSG_AUTH_RESP, ok ? 0 : -1, ok ? "" : "unauthorized");
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+            freeProtocolBuffer(&frame);
+            continue;
+        }
+
+        if (!authed && msg_type != SK_MSG_RAFT_VOTE_REQ && msg_type != SK_MSG_RAFT_APPEND_REQ) {
+            sendErrorResponse(sock, "Authentication required");
+            freeProtocolBuffer(&frame);
+            continue;
+        }
+
         switch (msg_type) {
             case SK_MSG_PRODUCE:
                 handle_produce(b, sock, &frame, &frame);
@@ -1568,7 +1614,7 @@ int broker_start(SimpleKafkaBroker *b) {
     } else {
         char zpath[128], zdata[256];
         snprintf(zpath, sizeof(zpath), "/brokers/ids/%d", b->cfg.broker_id);
-        snprintf(zdata, sizeof(zdata), "%s:%u", b->cfg.host, (unsigned)b->bound_port);
+        snprintf(zdata, sizeof(zdata), "%s:%u", effective_advertise_host(b), (unsigned)b->bound_port);
         if (zk_create_ephemeral(b->zk, zpath, zdata) != 0) {
             broker_stop(b);
             return -1;

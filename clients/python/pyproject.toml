@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sidkafka"
+version = "0.1.0"
+description = "Zero-dependency Python client and CLI for SidKafka"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+sidkafka-cli = "sidkafka.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sidkafka*"]
