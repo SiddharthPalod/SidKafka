@@ -116,11 +116,11 @@ Start a single-node **KRaft** broker with zero ZooKeeper configuration:
 CMake also builds the shared library `sidkafka.dll` / `libsidkafka.so` exporting `include/client.h`.
 
 **Single-File Drop-In Wrappers** (zero external dependencies; copy directly into any project):
-- **Python** (`clients/python/sidkafka/client.py`, plus `sidkafka-cli` in `cli.py`): `SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
-- **Node.js / TypeScript** (`clients/node/index.js`, `index.d.ts`): `await SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
-- **C / C++** (`clients/c/sidkafka_wrapper.h`): `#define SIDKAFKA_IMPLEMENTATION` + `#include "sidkafka_wrapper.h"` (`skw_connect`, `skw_create_topic`, `skw_produce`, `skw_fetch_one`)
-- **Java** (`clients/java/SidKafkaClient.java`): `SidKafkaClient.connect("sidkafka://[token@]host:9092/namespace")`
-- **Go** (`clients/go/sidkafka.go`): `sidkafka.Connect("sidkafka://[token@]host:9092/namespace")`
+- **Python** (`wrappers/python/sidkafka/client.py`, plus `sidkafka-cli` in `cli.py`): `SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
+- **Node.js / TypeScript** (`wrappers/node/index.js`, `index.d.ts`): `await SidKafka.connect("sidkafka://[token@]host:9092/namespace")`
+- **C / C++** (`wrappers/c/sidkafka_wrapper.h`): `#define SIDKAFKA_IMPLEMENTATION` + `#include "sidkafka_wrapper.h"` (`skw_connect`, `skw_create_topic`, `skw_produce`, `skw_fetch_one`)
+- **Java** (`wrappers/java/SidKafkaClient.java`): `SidKafkaClient.connect("sidkafka://[token@]host:9092/namespace")`
+- **Go** (`wrappers/go/sidkafka.go`): `sidkafka.Connect("sidkafka://[token@]host:9092/namespace")`
 
 ### 1. Run a Live Persistent Server + Async Gibberish Client (2 Terminals)
 Start the long-running SidKafka server (stays online until `Ctrl+C`, prints live metrics every 3s):
