@@ -106,7 +106,8 @@ int partition_sendfile_fetch(Partition *p, uint64_t offset, uint32_t max_bytes, 
     sk_rwlock_rdlock(&p->lock);
     if (p->segment_count == 0 || offset >= p->next_offset) {
         sk_rwlock_rdunlock(&p->lock);
-        ProtocolBuffer empty = encodeFetchResponse(NULL, 0, 0, "");
+        ProtocolBuffer empty;
+        if (encodeFetchResponse(&empty, NULL, 0, 0, "") != 0) return -1;
         int rc = proto_send_frame(sock, &empty);
         freeProtocolBuffer(&empty);
         return rc;

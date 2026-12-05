@@ -157,7 +157,8 @@ int proto_recv_frame(sk_socket_t sock, ProtocolBuffer *out) {
 }
 
 int sendErrorResponse(sk_socket_t sock, const char *error_message) {
-    ProtocolBuffer b = encodeErrorResponse(-1, error_message ? error_message : "error");
+    ProtocolBuffer b;
+    if (encodeErrorResponse(&b, -1, error_message ? error_message : "error") != 0) return -1;
     int rc = proto_send_frame(sock, &b);
     freeProtocolBuffer(&b);
     return rc;

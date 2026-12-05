@@ -62,10 +62,11 @@ SidKafka/
 ├── README.md
 ├── CMakeLists.txt
 ├── include/          # Public C headers (platform, protocol, partition, kraft, zookeeper, client, metrics)
-├── common/           # Cross-platform sockets/threads/FS (platform.c) and metrics (metrics.c)
-├── broker/           # BrokerInfo, Protocol, Partition, TieredStorage, KRaft, Zookeeper, Zookeeper_Client, SimpleKafkaBroker
-├── client/           # SimpleKafkaClient, Producer, Consumer
-├── src/main.c        # Server (--server) and demo (--demo) entry point
+├── common/           # Cross-platform FS/CRC (platform.c), net (platform_net.c), sync (platform_sync.c), metrics.c
+├── broker/           # Modular SRP components: Broker*, Protocol*, Partition*, KRaft*, ZkStore/Watch/Wal/Rpc/Client*, TieredStorage
+├── client/           # SimpleKafkaClient, Producer, Consumer, Streams
+├── wrappers/         # Zero-dependency drop-in wrappers (python, node, c, java, go)
+├── src/main.c        # Server (start/--server), healthcheck, version, and demo (--demo) entry point
 ├── src/live_client.c # Standalone async gibberish producer + consumer client
 └── test/             # Unit, integration, and benchmark suites (test_*.c, bench_kafka.c, test.md)
 ```
@@ -194,10 +195,12 @@ ctest --test-dir build --output-on-failure
 
 | Workload | SidKafka / SidZK | Paper Baseline | Ratio |
 | --- | ---: | ---: | ---: |
-| **Kafka Storage Write (200B)** | 95,478 msg/s | 50,000 msg/s (NetDB 2011) | 1.91x |
-| **Kafka Storage Read (64KB)** | 202,823 msg/s | 22,000 msg/s (NetDB 2011) | 9.22x |
-| **Kafka 1-Broker Produce (batch 50)** | 77,399 msg/s | 50,000 msg/s (NetDB 2011) | 1.55x |
-| **Kafka 1-Broker Consume (pull)** | 174,391 msg/s | 22,000 msg/s (NetDB 2011) | 7.93x |
-| **Kafka 3-Broker Multi-Client Cons (`rf=2`)** | 215,404 msg/s | 250,000 msg/s (Modern OMB) | 0.86x |
-| **ZK 8-Client Write (`CREATE`)** | 16,237 ops/s | 20,000 ops/s (USENIX 2010) | 0.81x |
-| **ZK 8-Client Read (`GET`)** | 15,566 ops/s | 80,000 ops/s (USENIX 2010) | 0.19x |
+| **Kafka Storage Write (200B)** | 75,201 msg/s | 50,000 msg/s (NetDB 2011) | 1.50x |
+| **Kafka Storage Read (64KB)** | 176,847 msg/s | 22,000 msg/s (NetDB 2011) | 8.04x |
+| **Kafka 1-Broker Produce (batch 50)** | 59,865 msg/s | 50,000 msg/s (NetDB 2011) | 1.20x |
+| **Kafka 1-Broker Consume (pull)** | 17,419 msg/s | 22,000 msg/s (NetDB 2011) | 0.79x |
+| **Kafka 3-Broker Multi-Client Prod (`rf=2`)** | 16,448 msg/s | 200,000 msg/s (Modern OMB) | 0.08x |
+| **Kafka 3-Broker Multi-Client Cons (`rf=2`)** | 24,805 msg/s | 250,000 msg/s (Modern OMB) | 0.10x |
+| **KRaft Controller Failover** | 302.2 ms | 200.0 ms (Modern OMB) | 0.66x |
+| **ZK 8-Client Write (`CREATE`)** | 28,550 ops/s | 20,000 ops/s (USENIX 2010) | 1.43x |
+| **ZK 8-Client Read (`GET batch32`)** | 32,829 ops/s | 80,000 ops/s (USENIX 2010) | 0.41x |

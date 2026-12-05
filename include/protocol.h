@@ -146,33 +146,33 @@ int proto_get_u64(ProtocolBuffer *b, uint64_t *v);
 int proto_get_bytes(ProtocolBuffer *b, void *out, size_t n);
 char *proto_get_string(ProtocolBuffer *b);
 
-/* Request encoders */
-ProtocolBuffer encodeProduceRequest(const char *topic, int32_t partition, const uint8_t *message, uint32_t message_length);
-ProtocolBuffer encodeProduceBatchRequest(const char *topic, int32_t partition,
-                                         const uint8_t *const *messages, const uint32_t *lengths, uint32_t count);
-ProtocolBuffer encodeFetchRequest(const char *topic, int32_t partition, int64_t offset, int32_t max_bytes);
-ProtocolBuffer encodeMetadataRequest(void);
-ProtocolBuffer encodeCreateTopicRequest(const char *topic, int32_t partitions, int16_t replication_factor);
-ProtocolBuffer encodeReplicateRequest(const char *topic, int32_t partition, int64_t offset, const uint8_t *message, uint32_t message_length);
-ProtocolBuffer encodeTopicNotification(const char *topic);
-ProtocolBuffer encodeJoinGroupRequest(const char *group_id, const char *member_id, const char *topic);
-ProtocolBuffer encodeLeaveGroupRequest(const char *group_id, const char *member_id);
-ProtocolBuffer encodeCommitOffsetRequest(const char *group_id, const char *topic, int32_t partition, int64_t offset);
-ProtocolBuffer encodeFetchOffsetRequest(const char *group_id, const char *topic, int32_t partition);
-ProtocolBuffer encodeApiVersionsRequest(void);
-ProtocolBuffer encodeAuthRequest(const char *token);
+/* Request encoders (0 on success, -1 on error) */
+int encodeProduceRequest(ProtocolBuffer *out, const char *topic, int32_t partition, const uint8_t *message, uint32_t message_length);
+int encodeProduceBatchRequest(ProtocolBuffer *out, const char *topic, int32_t partition,
+                              const uint8_t *const *messages, const uint32_t *lengths, uint32_t count);
+int encodeFetchRequest(ProtocolBuffer *out, const char *topic, int32_t partition, int64_t offset, int32_t max_bytes);
+int encodeMetadataRequest(ProtocolBuffer *out);
+int encodeCreateTopicRequest(ProtocolBuffer *out, const char *topic, int32_t partitions, int16_t replication_factor);
+int encodeReplicateRequest(ProtocolBuffer *out, const char *topic, int32_t partition, int64_t offset, const uint8_t *message, uint32_t message_length);
+int encodeTopicNotification(ProtocolBuffer *out, const char *topic);
+int encodeJoinGroupRequest(ProtocolBuffer *out, const char *group_id, const char *member_id, const char *topic);
+int encodeLeaveGroupRequest(ProtocolBuffer *out, const char *group_id, const char *member_id);
+int encodeCommitOffsetRequest(ProtocolBuffer *out, const char *group_id, const char *topic, int32_t partition, int64_t offset);
+int encodeFetchOffsetRequest(ProtocolBuffer *out, const char *group_id, const char *topic, int32_t partition);
+int encodeApiVersionsRequest(ProtocolBuffer *out);
+int encodeAuthRequest(ProtocolBuffer *out, const char *token);
 
-/* Response encoders */
-ProtocolBuffer encodeProduceResponse(int64_t offset, int32_t error_code, const char *error_message);
-ProtocolBuffer encodeFetchResponse(const FetchMessage *messages, uint32_t count, int32_t error_code, const char *error_message);
-ProtocolBuffer encodeMetadataResponse(const BrokerMetadata *brokers, uint32_t broker_count,
-                                      const TopicMetadata *topics, uint32_t topic_count,
-                                      int32_t error_code, const char *error_message);
-ProtocolBuffer encodeStatusResponse(SkMsgType type, int32_t error_code, const char *error_message);
-ProtocolBuffer encodeApiVersionsResponse(uint16_t min_version, uint16_t max_version, uint8_t auth_required);
-ProtocolBuffer encodeJoinGroupResponse(const int32_t *partitions, uint32_t count, int32_t error_code, const char *error_message);
-ProtocolBuffer encodeFetchOffsetResponse(int64_t offset, int32_t error_code, const char *error_message);
-ProtocolBuffer encodeErrorResponse(int32_t error_code, const char *error_message);
+/* Response encoders (0 on success, -1 on error) */
+int encodeProduceResponse(ProtocolBuffer *out, int64_t offset, int32_t error_code, const char *error_message);
+int encodeFetchResponse(ProtocolBuffer *out, const FetchMessage *messages, uint32_t count, int32_t error_code, const char *error_message);
+int encodeMetadataResponse(ProtocolBuffer *out, const BrokerMetadata *brokers, uint32_t broker_count,
+                           const TopicMetadata *topics, uint32_t topic_count,
+                           int32_t error_code, const char *error_message);
+int encodeStatusResponse(ProtocolBuffer *out, SkMsgType type, int32_t error_code, const char *error_message);
+int encodeApiVersionsResponse(ProtocolBuffer *out, uint16_t min_version, uint16_t max_version, uint8_t auth_required);
+int encodeJoinGroupResponse(ProtocolBuffer *out, const int32_t *partitions, uint32_t count, int32_t error_code, const char *error_message);
+int encodeFetchOffsetResponse(ProtocolBuffer *out, int64_t offset, int32_t error_code, const char *error_message);
+int encodeErrorResponse(ProtocolBuffer *out, int32_t error_code, const char *error_message);
 
 /* Response decoders */
 ProduceResult decodeProduceResponse(ProtocolBuffer *b);

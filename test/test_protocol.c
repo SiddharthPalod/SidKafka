@@ -5,7 +5,8 @@
 
 static void test_sbo_small_produce_roundtrip(void) {
     const uint8_t payload[] = "hello-sidkafka";
-    ProtocolBuffer req = encodeProduceRequest("events", 2, payload, (uint32_t)(sizeof(payload) - 1));
+    ProtocolBuffer req;
+    ASSERT_EQ(encodeProduceRequest(&req, "events", 2, payload, (uint32_t)(sizeof(payload) - 1)), 0);
     ASSERT_TRUE(proto_buf_cdata(&req) != NULL);
     ASSERT_EQ(req.heap_owned, 0); /* Small Buffer Optimization: no malloc */
 
@@ -31,7 +32,8 @@ static void test_heap_growth_large_payload(void) {
     uint8_t big[2048];
     for (size_t i = 0; i < sizeof(big); ++i) big[i] = (uint8_t)(i & 0xFF);
 
-    ProtocolBuffer req = encodeProduceRequest("large-topic", 0, big, sizeof(big));
+    ProtocolBuffer req;
+    ASSERT_EQ(encodeProduceRequest(&req, "large-topic", 0, big, sizeof(big)), 0);
     ASSERT_TRUE(req.data != NULL);
     ASSERT_EQ(req.heap_owned, 1); /* Exceeds 512B inline buffer -> heap */
 
@@ -63,7 +65,8 @@ static void test_fetch_and_metadata_responses(void) {
     msgs[1].data = (uint8_t *)"beta-msg";
     msgs[1].length = 8;
 
-    ProtocolBuffer fbuf = encodeFetchResponse(msgs, 2, 0, "");
+    ProtocolBuffer fbuf;
+    ASSERT_EQ(encodeFetchResponse(&fbuf, msgs, 2, 0, ""), 0);
     ASSERT_TRUE(proto_buf_cdata(&fbuf) != NULL);
     FetchResult fr = decodeFetchResponse(&fbuf);
     ASSERT_EQ(fr.error_code, 0);
@@ -88,7 +91,8 @@ static void test_fetch_and_metadata_responses(void) {
     TopicMetadata tm[1] = {
         {"orders", pm, 1}
     };
-    ProtocolBuffer mbuf = encodeMetadataResponse(bm, 2, tm, 1, 0, "");
+    ProtocolBuffer mbuf;
+    ASSERT_EQ(encodeMetadataResponse(&mbuf, bm, 2, tm, 1, 0, ""), 0);
     MetadataResult mr = decodeMetadataResponse(&mbuf);
     ASSERT_EQ(mr.error_code, 0);
     ASSERT_EQ(mr.broker_count, 2);

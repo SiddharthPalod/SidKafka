@@ -5,15 +5,19 @@
 #include <string.h>
 
 static void send_status_resp(sk_socket_t sock, SkMsgType type, int32_t err, const char *msg) {
-    ProtocolBuffer resp = encodeStatusResponse(type, err, msg);
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeStatusResponse(&resp, type, err, msg) == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }
 
 static void send_produce_resp(sk_socket_t sock, int64_t off, int32_t err, const char *msg) {
-    ProtocolBuffer resp = encodeProduceResponse(off, err, msg);
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeProduceResponse(&resp, off, err, msg) == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }
 
 static void forward_to_broker(const BrokerInfo *target, const ProtocolBuffer *req, sk_socket_t client_sock) {
@@ -48,8 +52,9 @@ static void replicate_batch_to_followers(SimpleKafkaBroker *b, const char *topic
         sk_socket_t fs = sk_tcp_connect(peer.host, peer.port, 1000);
         if (fs == SK_INVALID_SOCKET) continue;
         for (uint32_t r = 0; r < count; ++r) {
-            ProtocolBuffer rreq = encodeReplicateRequest(topic, part_id, (int64_t)offs[r], ptrs[r], lens[r]);
-            if (proto_send_frame(fs, &rreq) == 0) {
+            ProtocolBuffer rreq;
+            if (encodeReplicateRequest(&rreq, topic, part_id, (int64_t)offs[r], ptrs[r], lens[r]) == 0 &&
+                proto_send_frame(fs, &rreq) == 0) {
                 ProtocolBuffer rresp;
                 if (proto_recv_frame(fs, &rresp) == 0) freeProtocolBuffer(&rresp);
             }
@@ -200,15 +205,19 @@ void bk_handle_fetch(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req
     free(topic_name);
 
     if (!part) {
-        ProtocolBuffer resp = encodeFetchResponse(NULL, 0, -1, "Unknown topic or partition");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeFetchResponse(&resp, NULL, 0, -1, "Unknown topic or partition") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
         return;
     }
     if (partition_sendfile_fetch(part, offset_u, max_bytes_u, sock) != 0) {
-        ProtocolBuffer resp = encodeFetchResponse(NULL, 0, -1, "Read failed");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeFetchResponse(&resp, NULL, 0, -1, "Read failed") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
     }
 }
 
@@ -242,12 +251,15 @@ void bk_handle_metadata(SimpleKafkaBroker *b, sk_socket_t sock) {
             tm[i].partitions[j].replica_ids = b->topics[i].partitions[j].replica_ids;
         }
     }
-    ProtocolBuffer resp = encodeMetadataResponse(bm, bcnt, tm, tcnt, 0, "");
+    ProtocolBuffer resp;
+    int enc_ok = encodeMetadataResponse(&resp, bm, bcnt, tm, tcnt, 0, "");
     sk_mutex_unlock(&b->meta_lock);
     for (uint32_t i = 0; i < tcnt; ++i) free(tm[i].partitions);
     free(tm); free(bm);
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    if (enc_ok == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }
 
 static void forward_to_controller(SimpleKafkaBroker *b, sk_socket_t sock, const ProtocolBuffer *raw) {

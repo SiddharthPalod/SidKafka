@@ -93,8 +93,8 @@ static int rpc_roundtrip(SimpleKafkaClient *c, const char *host, uint16_t port,
 
 int kafka_client_refresh_metadata(SimpleKafkaClient *c) {
     if (!c) return -1;
-    ProtocolBuffer req = encodeMetadataRequest();
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeMetadataRequest(&req) != 0) return -1;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
 
     if (!got) {
@@ -160,8 +160,8 @@ static int find_leader_endpoint(SimpleKafkaClient *c, const char *topic, int32_t
 
 int kafka_client_create_topic(SimpleKafkaClient *c, const char *topic, int32_t partitions, int16_t replication_factor) {
     if (!c || !topic || partitions <= 0 || replication_factor <= 0) return -1;
-    ProtocolBuffer req = encodeCreateTopicRequest(topic, partitions, replication_factor);
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeCreateTopicRequest(&req, topic, partitions, replication_factor) != 0) return -1;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
     if (!got) {
         sk_mutex_lock(&c->lock);
@@ -239,8 +239,8 @@ int64_t kafka_client_send(SimpleKafkaClient *c, const char *topic, int32_t parti
             if (find_leader_endpoint(c, topic, partition, host, sizeof(host), &port) != 0) return -1;
         }
 
-        ProtocolBuffer req = encodeProduceRequest(topic, partition, message, length);
-        ProtocolBuffer resp;
+        ProtocolBuffer req, resp;
+        if (encodeProduceRequest(&req, topic, partition, message, length) != 0) return -1;
         int ok = (rpc_roundtrip(c, host, port, &req, &resp) == 0);
         freeProtocolBuffer(&req);
         if (!ok) {
@@ -269,8 +269,8 @@ int64_t kafka_client_send_batch(SimpleKafkaClient *c, const char *topic, int32_t
             if (find_leader_endpoint(c, topic, partition, host, sizeof(host), &port) != 0) return -1;
         }
 
-        ProtocolBuffer req = encodeProduceBatchRequest(topic, partition, messages, lengths, count);
-        ProtocolBuffer resp;
+        ProtocolBuffer req, resp;
+        if (encodeProduceBatchRequest(&req, topic, partition, messages, lengths, count) != 0) return -1;
         int ok = (rpc_roundtrip(c, host, port, &req, &resp) == 0);
         freeProtocolBuffer(&req);
         if (!ok) {
@@ -303,8 +303,8 @@ FetchResult kafka_client_fetch(SimpleKafkaClient *c, const char *topic, int32_t 
             if (find_leader_endpoint(c, topic, partition, host, sizeof(host), &port) != 0) return empty;
         }
 
-        ProtocolBuffer req = encodeFetchRequest(topic, partition, offset, max_bytes);
-        ProtocolBuffer resp;
+        ProtocolBuffer req, resp;
+        if (encodeFetchRequest(&req, topic, partition, offset, max_bytes) != 0) return empty;
         int ok = (rpc_roundtrip(c, host, port, &req, &resp) == 0);
         freeProtocolBuffer(&req);
         if (!ok) {
@@ -325,8 +325,8 @@ JoinGroupResult kafka_client_join_group(SimpleKafkaClient *c, const char *group_
                                         const char *member_id, const char *topic) {
     JoinGroupResult empty = {NULL, 0, -1, NULL};
     if (!c || !group_id || !member_id || !topic) return empty;
-    ProtocolBuffer req = encodeJoinGroupRequest(group_id, member_id, topic);
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeJoinGroupRequest(&req, group_id, member_id, topic) != 0) return empty;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
     freeProtocolBuffer(&req);
     if (!got) return empty;
@@ -337,8 +337,8 @@ JoinGroupResult kafka_client_join_group(SimpleKafkaClient *c, const char *group_
 
 int kafka_client_leave_group(SimpleKafkaClient *c, const char *group_id, const char *member_id) {
     if (!c || !group_id || !member_id) return -1;
-    ProtocolBuffer req = encodeLeaveGroupRequest(group_id, member_id);
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeLeaveGroupRequest(&req, group_id, member_id) != 0) return -1;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
     freeProtocolBuffer(&req);
     if (!got) return -1;
@@ -352,8 +352,8 @@ int kafka_client_leave_group(SimpleKafkaClient *c, const char *group_id, const c
 int kafka_client_commit_offset(SimpleKafkaClient *c, const char *group_id, const char *topic,
                                int32_t partition, int64_t offset) {
     if (!c || !group_id || !topic) return -1;
-    ProtocolBuffer req = encodeCommitOffsetRequest(group_id, topic, partition, offset);
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeCommitOffsetRequest(&req, group_id, topic, partition, offset) != 0) return -1;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
     freeProtocolBuffer(&req);
     if (!got) return -1;
@@ -367,8 +367,8 @@ int kafka_client_commit_offset(SimpleKafkaClient *c, const char *group_id, const
 int64_t kafka_client_fetch_offset(SimpleKafkaClient *c, const char *group_id, const char *topic,
                                   int32_t partition) {
     if (!c || !group_id || !topic) return -1;
-    ProtocolBuffer req = encodeFetchOffsetRequest(group_id, topic, partition);
-    ProtocolBuffer resp;
+    ProtocolBuffer req, resp;
+    if (encodeFetchOffsetRequest(&req, group_id, topic, partition) != 0) return -1;
     int got = (rpc_roundtrip(c, c->bootstrap_host, c->bootstrap_port, &req, &resp) == 0);
     freeProtocolBuffer(&req);
     if (!got) return -1;

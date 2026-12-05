@@ -206,8 +206,8 @@ void bk_zk_notify_others(SimpleKafkaBroker *b, const char *topic_name) {
     for (size_t i = 0; i < peer_cnt; ++i) {
         sk_socket_t s = sk_tcp_connect(peers[i].host, peers[i].port, 1000);
         if (s != SK_INVALID_SOCKET) {
-            ProtocolBuffer req = encodeTopicNotification(topic_name);
-            if (proto_send_frame(s, &req) == 0) {
+            ProtocolBuffer req;
+            if (encodeTopicNotification(&req, topic_name) == 0 && proto_send_frame(s, &req) == 0) {
                 ProtocolBuffer resp;
                 if (proto_recv_frame(s, &resp) == 0) freeProtocolBuffer(&resp);
             }

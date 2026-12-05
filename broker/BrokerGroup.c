@@ -90,9 +90,11 @@ void bk_handle_join_group(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer
     char *topic = proto_get_string(req);
     if (!group_id || !member_id || !topic) {
         free(group_id); free(member_id); free(topic);
-        ProtocolBuffer resp = encodeJoinGroupResponse(NULL, 0, -1, "Invalid join group request");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeJoinGroupResponse(&resp, NULL, 0, -1, "Invalid join group request") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
         return;
     }
     if (b->cfg.mode == BROKER_MODE_ZOOKEEPER) bk_zk_load_all_topics(b);
@@ -103,9 +105,11 @@ void bk_handle_join_group(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer
 
     if (num_parts == 0) {
         free(group_id); free(member_id); free(topic);
-        ProtocolBuffer resp = encodeJoinGroupResponse(NULL, 0, -1, "Unknown topic");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeJoinGroupResponse(&resp, NULL, 0, -1, "Unknown topic") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
         return;
     }
 
@@ -143,9 +147,11 @@ void bk_handle_join_group(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer
     }
     sk_mutex_unlock(&b->group_lock);
 
-    ProtocolBuffer resp = encodeJoinGroupResponse(assigned, acnt, g ? 0 : -1, g ? "" : "Group error");
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeJoinGroupResponse(&resp, assigned, acnt, g ? 0 : -1, g ? "" : "Group error") == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
     free(assigned); free(group_id); free(member_id); free(topic);
 }
 
@@ -169,9 +175,11 @@ void bk_handle_leave_group(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffe
         sk_mutex_unlock(&b->group_lock);
     }
     free(group_id); free(member_id);
-    ProtocolBuffer resp = encodeStatusResponse(SK_MSG_LEAVE_GROUP_RESP, 0, "");
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeStatusResponse(&resp, SK_MSG_LEAVE_GROUP_RESP, 0, "") == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }
 
 void bk_handle_commit_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req) {
@@ -181,9 +189,11 @@ void bk_handle_commit_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuf
     uint64_t off_u = 0;
     if (!group_id || !topic || !proto_get_u32(req, &part_u) || !proto_get_u64(req, &off_u)) {
         free(group_id); free(topic);
-        ProtocolBuffer resp = encodeStatusResponse(SK_MSG_COMMIT_OFFSET_RESP, -1, "Invalid commit offset");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeStatusResponse(&resp, SK_MSG_COMMIT_OFFSET_RESP, -1, "Invalid commit offset") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
         return;
     }
     int ok = 0;
@@ -195,9 +205,11 @@ void bk_handle_commit_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuf
     }
     sk_mutex_unlock(&b->group_lock);
     free(group_id); free(topic);
-    ProtocolBuffer resp = encodeStatusResponse(SK_MSG_COMMIT_OFFSET_RESP, ok ? 0 : -1, ok ? "" : "Commit failed");
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeStatusResponse(&resp, SK_MSG_COMMIT_OFFSET_RESP, ok ? 0 : -1, ok ? "" : "Commit failed") == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }
 
 void bk_handle_fetch_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req) {
@@ -206,9 +218,11 @@ void bk_handle_fetch_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuff
     uint32_t part_u = 0;
     if (!group_id || !topic || !proto_get_u32(req, &part_u)) {
         free(group_id); free(topic);
-        ProtocolBuffer resp = encodeFetchOffsetResponse(-1, -1, "Invalid fetch offset");
-        proto_send_frame(sock, &resp);
-        freeProtocolBuffer(&resp);
+        ProtocolBuffer resp;
+        if (encodeFetchOffsetResponse(&resp, -1, -1, "Invalid fetch offset") == 0) {
+            proto_send_frame(sock, &resp);
+            freeProtocolBuffer(&resp);
+        }
         return;
     }
     int64_t found_off = -1;
@@ -227,7 +241,9 @@ void bk_handle_fetch_offset(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuff
     }
     sk_mutex_unlock(&b->group_lock);
     free(group_id); free(topic);
-    ProtocolBuffer resp = encodeFetchOffsetResponse(found_off, 0, "");
-    proto_send_frame(sock, &resp);
-    freeProtocolBuffer(&resp);
+    ProtocolBuffer resp;
+    if (encodeFetchOffsetResponse(&resp, found_off, 0, "") == 0) {
+        proto_send_frame(sock, &resp);
+        freeProtocolBuffer(&resp);
+    }
 }

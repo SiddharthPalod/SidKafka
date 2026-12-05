@@ -125,9 +125,11 @@ static void serve_client_socket(SimpleKafkaBroker *b, sk_socket_t sock) {
         if (!proto_get_u8(&frame, &msg_type)) { freeProtocolBuffer(&frame); break; }
 
         if (msg_type == SK_MSG_API_VERSIONS) {
-            ProtocolBuffer resp = encodeApiVersionsResponse(1, 1, (uint8_t)(b->cfg.auth_token[0] != '\0'));
-            proto_send_frame(sock, &resp);
-            freeProtocolBuffer(&resp);
+            ProtocolBuffer resp;
+            if (encodeApiVersionsResponse(&resp, 1, 1, (uint8_t)(b->cfg.auth_token[0] != '\0')) == 0) {
+                proto_send_frame(sock, &resp);
+                freeProtocolBuffer(&resp);
+            }
             freeProtocolBuffer(&frame);
             continue;
         }
@@ -136,9 +138,11 @@ static void serve_client_socket(SimpleKafkaBroker *b, sk_socket_t sock) {
             int ok = (b->cfg.auth_token[0] == '\0') || (tok && constant_time_streq(tok, b->cfg.auth_token));
             free(tok);
             if (ok) authed = 1;
-            ProtocolBuffer resp = encodeStatusResponse(SK_MSG_AUTH_RESP, ok ? 0 : -1, ok ? "" : "unauthorized");
-            proto_send_frame(sock, &resp);
-            freeProtocolBuffer(&resp);
+            ProtocolBuffer resp;
+            if (encodeStatusResponse(&resp, SK_MSG_AUTH_RESP, ok ? 0 : -1, ok ? "" : "unauthorized") == 0) {
+                proto_send_frame(sock, &resp);
+                freeProtocolBuffer(&resp);
+            }
             freeProtocolBuffer(&frame);
             continue;
         }
