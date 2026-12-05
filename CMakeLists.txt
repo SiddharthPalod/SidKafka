@@ -8,14 +8,31 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 add_library(sidkafka_core STATIC
     common/platform.c
+    common/platform_net.c
+    common/platform_sync.c
     common/metrics.c
     broker/BrokerInfo.c
     broker/Protocol.c
+    broker/ProtocolEncode.c
+    broker/ProtocolDecode.c
     broker/TieredStorage.c
     broker/Partition.c
+    broker/PartitionSegment.c
+    broker/PartitionRead.c
     broker/KRaft.c
+    broker/KRaftConsensus.c
+    broker/ZkStore.c
+    broker/ZkWatch.c
+    broker/ZkWal.c
+    broker/ZkRpc.c
     broker/Zookeeper.c
+    broker/ZkClientNet.c
+    broker/ZkClientOps.c
     broker/Zookeeper_Client.c
+    broker/BrokerMetaZk.c
+    broker/BrokerMetaKraft.c
+    broker/BrokerGroup.c
+    broker/BrokerDataRpc.c
     broker/SimpleKafkaBroker.c
     client/SimpleKafkaClient.c
     client/Producer.c
@@ -25,14 +42,31 @@ add_library(sidkafka_core STATIC
 
 add_library(sidkafka SHARED
     common/platform.c
+    common/platform_net.c
+    common/platform_sync.c
     common/metrics.c
     broker/BrokerInfo.c
     broker/Protocol.c
+    broker/ProtocolEncode.c
+    broker/ProtocolDecode.c
     broker/TieredStorage.c
     broker/Partition.c
+    broker/PartitionSegment.c
+    broker/PartitionRead.c
     broker/KRaft.c
+    broker/KRaftConsensus.c
+    broker/ZkStore.c
+    broker/ZkWatch.c
+    broker/ZkWal.c
+    broker/ZkRpc.c
     broker/Zookeeper.c
+    broker/ZkClientNet.c
+    broker/ZkClientOps.c
     broker/Zookeeper_Client.c
+    broker/BrokerMetaZk.c
+    broker/BrokerMetaKraft.c
+    broker/BrokerGroup.c
+    broker/BrokerDataRpc.c
     broker/SimpleKafkaBroker.c
     client/SimpleKafkaClient.c
     client/Producer.c
