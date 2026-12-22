@@ -3,9 +3,9 @@
 
 #include "kraft.h"
 
-#define KRAFT_HEARTBEAT_MS 45
-#define KRAFT_ELECTION_MIN_MS 180
-#define KRAFT_ELECTION_MAX_MS 340
+#define KRAFT_HEARTBEAT_MS 25
+#define KRAFT_ELECTION_MIN_MS 95
+#define KRAFT_ELECTION_MAX_MS 175
 
 struct KRaftNode {
     int32_t node_id;

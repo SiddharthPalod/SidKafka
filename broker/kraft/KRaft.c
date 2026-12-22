@@ -69,7 +69,7 @@ void kraft_become_follower_locked(KRaftNode *k, uint64_t new_term, int32_t leade
 static void *kraft_ticker_loop(void *arg) {
     KRaftNode *k = (KRaftNode *)arg;
     while (k->running) {
-        sk_sleep_ms(20);
+        sk_sleep_ms(10);
         if (!k->running) break;
         uint64_t now = sk_now_ms();
         int do_heartbeat = 0, do_election = 0;

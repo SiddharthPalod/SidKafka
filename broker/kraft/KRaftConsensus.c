@@ -4,8 +4,9 @@
 #include <string.h>
 
 static int rpc_kraft(const KRaftPeer *peer, const ProtocolBuffer *req, ProtocolBuffer *resp) {
-    sk_socket_t s = sk_tcp_connect(peer->host, peer->port, 120);
+    sk_socket_t s = sk_tcp_connect(peer->host, peer->port, 40);
     if (s == SK_INVALID_SOCKET) return -1;
+    sk_socket_set_nodelay(s, 1);
     int rc = (proto_send_frame(s, req) == 0 && proto_recv_frame(s, resp) == 0) ? 0 : -1;
     sk_socket_close(s);
     return rc;
@@ -96,7 +97,9 @@ void kraft_start_election(KRaftNode *k) {
     size_t pcnt = 0;
     uint64_t term = 0, lli = 0, llt = 0;
 
+    int32_t prev_leader = -1;
     sk_mutex_lock(&k->lock);
+    prev_leader = k->leader_id;
     k->role = KRAFT_CANDIDATE;
     k->current_term++;
     k->voted_for = k->node_id;
@@ -110,31 +113,36 @@ void kraft_start_election(KRaftNode *k) {
     sk_mutex_unlock(&k->lock);
 
     size_t votes = 1, quorum = (pcnt / 2) + 1;
-    for (size_t i = 0; i < pcnt && k->running; ++i) {
-        if (peers_copy[i].id == k->node_id || peers_copy[i].port == 0) continue;
-        ProtocolBuffer req, resp;
-        proto_buf_init(&req);
-        proto_put_u8(&req, SK_MSG_RAFT_VOTE_REQ);
-        proto_put_u64(&req, term); proto_put_u32(&req, (uint32_t)k->node_id);
-        proto_put_u64(&req, lli); proto_put_u64(&req, llt);
-        if (rpc_kraft(&peers_copy[i], &req, &resp) == 0) {
-            uint8_t rtype = 0, granted = 0;
-            uint64_t rterm = 0;
-            if (proto_get_u8(&resp, &rtype) && rtype == SK_MSG_RAFT_VOTE_RESP &&
-                proto_get_u64(&resp, &rterm) && proto_get_u8(&resp, &granted)) {
-                sk_mutex_lock(&k->lock);
-                if (rterm > k->current_term) {
-                    kraft_become_follower_locked(k, rterm, -1);
+    for (int pass = 0; pass < 2 && votes < quorum && k->running; ++pass) {
+        for (size_t i = 0; i < pcnt && votes < quorum && k->running; ++i) {
+            if (peers_copy[i].id == k->node_id || peers_copy[i].port == 0) continue;
+            /* Query live followers before the previous (likely dead) leader */
+            if ((pass == 0 && peers_copy[i].id == prev_leader) ||
+                (pass == 1 && peers_copy[i].id != prev_leader)) continue;
+            ProtocolBuffer req, resp;
+            proto_buf_init(&req);
+            proto_put_u8(&req, SK_MSG_RAFT_VOTE_REQ);
+            proto_put_u64(&req, term); proto_put_u32(&req, (uint32_t)k->node_id);
+            proto_put_u64(&req, lli); proto_put_u64(&req, llt);
+            if (rpc_kraft(&peers_copy[i], &req, &resp) == 0) {
+                uint8_t rtype = 0, granted = 0;
+                uint64_t rterm = 0;
+                if (proto_get_u8(&resp, &rtype) && rtype == SK_MSG_RAFT_VOTE_RESP &&
+                    proto_get_u64(&resp, &rterm) && proto_get_u8(&resp, &granted)) {
+                    sk_mutex_lock(&k->lock);
+                    if (rterm > k->current_term) {
+                        kraft_become_follower_locked(k, rterm, -1);
+                        sk_mutex_unlock(&k->lock);
+                        freeProtocolBuffer(&resp); freeProtocolBuffer(&req);
+                        return;
+                    }
                     sk_mutex_unlock(&k->lock);
-                    freeProtocolBuffer(&resp); freeProtocolBuffer(&req);
-                    return;
+                    if (granted) votes++;
                 }
-                sk_mutex_unlock(&k->lock);
-                if (granted) votes++;
+                freeProtocolBuffer(&resp);
             }
-            freeProtocolBuffer(&resp);
+            freeProtocolBuffer(&req);
         }
-        freeProtocolBuffer(&req);
     }
 
     int became_leader = 0;
