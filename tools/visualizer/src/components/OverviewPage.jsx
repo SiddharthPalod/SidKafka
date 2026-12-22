@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowRight, Cpu, Layers, ShieldCheck, Zap, Check, Copy, CheckCircle2 } from "lucide-react";
+import { ArrowRight, Cpu, Layers, Zap, Check, Copy, CheckCircle2, Download } from "lucide-react";
 
 export default function OverviewPage({ status, onNavigate }) {
   const [copied, setCopied] = useState(false);
@@ -333,11 +333,57 @@ export default function OverviewPage({ status, onNavigate }) {
         </div>
       </section>
 
-      {/* Connect in 1 Line */}
+      {/* Connect in 1 Line + 3-Step Quickstart */}
       <section style={{ paddingTop: 40, borderTop: "1px solid var(--border)" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 16 }}>
-          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 800 }}>Connect in One Line (Zero Dependencies)</h3>
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>5 single-file wrappers included</span>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "flex-end", gap: 16, marginBottom: 22 }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--brand-ink)", marginBottom: 6 }}>
+              DEVELOPER QUICKSTART
+            </div>
+            <h3 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: "-0.02em" }}>
+              Up and running in 3 steps
+            </h3>
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <a
+              href="/api/download/broker"
+              download
+              className="btn btn-primary"
+              style={{ textDecoration: "none", borderRadius: 999 }}
+            >
+              <Download size={14} /> Download Broker Binary
+            </a>
+            <a
+              href="https://github.com/SiddharthPalod/SidKafka/releases/latest"
+              target="_blank"
+              rel="noreferrer"
+              className="btn"
+              style={{ textDecoration: "none", borderRadius: 999 }}
+            >
+              GitHub Releases
+            </a>
+          </div>
+        </div>
+
+        <div className="bento-3" style={{ gap: 24, marginBottom: 28 }}>
+          {[
+            ["1. Start the Broker", "./kafka start --mode kraft --port 9092", "Runs a single < 300 KB native binary with zero JVM or external ZooKeeper."],
+            ["2. Copy a 1-File Wrapper", "wrappers/python | node | go | java | c", "Zero external dependencies. Drop the wrapper file straight into your app."],
+            ["3. Connect & Stream", 'SidKafka.connect("sidkafka://127.0.0.1:9092")', "Create topics, produce batches, join consumer groups, and commit offsets."],
+          ].map(([title, cmd, desc]) => (
+            <div key={title} style={{ paddingTop: 14, borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontSize: 14, fontWeight: 700, color: "var(--ink)" }}>{title}</div>
+              <code className="mono" style={{ display: "block", fontSize: 12, color: "var(--brand-ink)", margin: "6px 0" }}>
+                {cmd}
+              </code>
+              <div style={{ fontSize: 12.5, color: "var(--muted)" }}>{desc}</div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
+          <h4 style={{ margin: 0, fontSize: 14, fontWeight: 700, color: "var(--ink-2)" }}>All 5 Zero-Dependency SDKs</h4>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Connect like MySQL</span>
         </div>
         <div style={{ borderTop: "1px solid var(--border)" }}>
           {sdks.map((s) => (

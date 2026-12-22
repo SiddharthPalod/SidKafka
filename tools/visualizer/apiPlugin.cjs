@@ -272,6 +272,18 @@ function createApiMiddleware({ autoStart = true } = {}) {
         return sendJson(res, 200, { logs: manager.logs });
       }
 
+      if (req.method === "GET" && urlPath === "/api/download/broker") {
+        const binPath = findKafkaBinary();
+        const binName = path.basename(binPath);
+        const stat = fs.statSync(binPath);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${binName}"`,
+          "Content-Length": stat.size,
+        });
+        return fs.createReadStream(binPath).pipe(res);
+      }
+
       if (req.method === "POST") {
         const body = await readJson(req);
 

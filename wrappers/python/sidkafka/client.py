@@ -121,6 +121,8 @@ class SidKafka:
         return cls(host=host, port=port, token=token, namespace=ns, timeout=timeout)
 
     def _topic(self, topic: str) -> str:
+        if not topic:
+            raise ValueError("topic must not be empty")
         if self.namespace and not topic.startswith(self.namespace + "."):
             return f"{self.namespace}.{topic}"
         return topic
@@ -235,6 +237,8 @@ class SidKafka:
         return offset
 
     def produce_batch(self, topic: str, values, partition: int = 0) -> int:
+        if not values:
+            raise ValueError("values must not be empty")
         t = self._topic(topic)
         parts = [bytes([SK_MSG_PRODUCE_BATCH]), _pack_str(t), struct.pack(">iI", partition, len(values))]
         for v in values:
@@ -250,6 +254,8 @@ class SidKafka:
         return offset
 
     def fetch(self, topic: str, partition: int = 0, offset: int = 0, max_bytes: int = 65536) -> list:
+        if partition < 0 or offset < 0 or max_bytes <= 0:
+            raise ValueError("partition/offset must be >= 0 and max_bytes > 0")
         t = self._topic(topic)
         payload = bytes([SK_MSG_FETCH]) + _pack_str(t) + struct.pack(">iqi", partition, offset, max_bytes)
         r = self._request(payload)
@@ -265,6 +271,31 @@ class SidKafka:
             val = r.bytes_u32()
             out.append(Message(topic=t, partition=partition, offset=off, value=val))
         return out
+
+    def join_group(self, group: str, member_id: str, topic: str) -> list:
+        if not group or not member_id:
+            raise ValueError("group and member_id must not be empty")
+        t = self._topic(topic)
+        payload = bytes([SK_MSG_JOIN_GROUP]) + _pack_str(group) + _pack_str(member_id) + _pack_str(t)
+        r = self._request(payload)
+        _ = r.u8()
+        err = r.i32()
+        msg = r.string()
+        if err != 0:
+            raise SidKafkaError(msg or f"join_group failed ({err})")
+        return [r.i32() for _ in range(r.u32())]
+
+    def leave_group(self, group: str, member_id: str) -> bool:
+        if not group or not member_id:
+            raise ValueError("group and member_id must not be empty")
+        payload = bytes([SK_MSG_LEAVE_GROUP]) + _pack_str(group) + _pack_str(member_id)
+        r = self._request(payload)
+        _ = r.u8()
+        err = r.i32()
+        msg = r.string()
+        if err != 0:
+            raise SidKafkaError(msg or f"leave_group failed ({err})")
+        return True
 
     def commit_offset(self, group: str, topic: str, partition: int, offset: int) -> bool:
         t = self._topic(topic)

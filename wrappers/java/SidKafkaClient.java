@@ -15,8 +15,12 @@ public class SidKafkaClient implements AutoCloseable {
     private static final byte SK_MSG_PRODUCE = 0x01;
     private static final byte SK_MSG_FETCH = 0x02;
     private static final byte SK_MSG_CREATE_TOPIC = 0x04;
+    private static final byte SK_MSG_PRODUCE_BATCH = 0x07;
+    private static final byte SK_MSG_JOIN_GROUP = 0x08;
+    private static final byte SK_MSG_LEAVE_GROUP = 0x09;
     private static final byte SK_MSG_COMMIT_OFFSET = 0x0A;
     private static final byte SK_MSG_FETCH_OFFSET = 0x0B;
+    private static final byte SK_MSG_API_VERSIONS = 0x0C;
     private static final byte SK_MSG_AUTH = 0x0D;
     private static final byte SK_MSG_ERROR_RESPONSE = 0x7F;
 
@@ -132,6 +136,7 @@ public class SidKafkaClient implements AutoCloseable {
         String msg = readStr(resp);
         if (err != 0) throw new IOException("fetch failed: " + msg);
         int count = resp.readInt();
+        if (count < 0) throw new IOException("Malformed fetch count: " + count);
         List<Message> list = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             long moff = resp.readLong();
@@ -141,6 +146,64 @@ public class SidKafkaClient implements AutoCloseable {
             list.add(new Message(t, partition, moff, data));
         }
         return list;
+    }
+
+    public long produceBatch(String topic, List<byte[]> values, int partition) throws IOException {
+        if (values == null || values.isEmpty()) throw new IllegalArgumentException("values must not be empty");
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        DataOutputStream req = new DataOutputStream(buf);
+        req.writeByte(SK_MSG_PRODUCE_BATCH);
+        writeStr(req, fullTopic(topic));
+        req.writeInt(partition);
+        req.writeInt(values.size());
+        for (byte[] v : values) {
+            req.writeInt(v.length);
+            req.write(v);
+        }
+        DataInputStream resp = rpc(buf.toByteArray());
+        resp.readByte();
+        long offset = resp.readLong();
+        int err = resp.readInt();
+        String msg = readStr(resp);
+        if (err != 0) throw new IOException("produceBatch failed: " + msg);
+        return offset;
+    }
+
+    public int[] joinGroup(String group, String memberId, String topic) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        DataOutputStream req = new DataOutputStream(buf);
+        req.writeByte(SK_MSG_JOIN_GROUP);
+        writeStr(req, group);
+        writeStr(req, memberId);
+        writeStr(req, fullTopic(topic));
+        DataInputStream resp = rpc(buf.toByteArray());
+        resp.readByte();
+        int err = resp.readInt();
+        String msg = readStr(resp);
+        if (err != 0) throw new IOException("joinGroup failed: " + msg);
+        int count = resp.readInt();
+        int[] parts = new int[Math.max(0, count)];
+        for (int i = 0; i < parts.length; i++) parts[i] = resp.readInt();
+        return parts;
+    }
+
+    public void leaveGroup(String group, String memberId) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        DataOutputStream req = new DataOutputStream(buf);
+        req.writeByte(SK_MSG_LEAVE_GROUP);
+        writeStr(req, group);
+        writeStr(req, memberId);
+        DataInputStream resp = rpc(buf.toByteArray());
+        resp.readByte();
+        int err = resp.readInt();
+        String msg = readStr(resp);
+        if (err != 0) throw new IOException("leaveGroup failed: " + msg);
+    }
+
+    public int[] apiVersions() throws IOException {
+        DataInputStream resp = rpc(new byte[]{SK_MSG_API_VERSIONS});
+        resp.readByte();
+        return new int[]{resp.readUnsignedShort(), resp.readUnsignedShort(), resp.readUnsignedByte()};
     }
 
     public void commitOffset(String group, String topic, int partition, long offset) throws IOException {

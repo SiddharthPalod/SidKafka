@@ -23,9 +23,14 @@ SidKafkaClient *skw_connect(const char *host, uint16_t port, const char *token, 
 void skw_close(SidKafkaClient *c);
 int skw_create_topic(SidKafkaClient *c, const char *topic, int32_t partitions, int16_t rf);
 int64_t skw_produce(SidKafkaClient *c, const char *topic, int32_t partition, const void *data, uint32_t len);
+int64_t skw_produce_batch(SidKafkaClient *c, const char *topic, int32_t partition,
+                          const void *const *ptrs, const uint32_t *lens, uint32_t count);
 /* Fetches up to 1 message starting at offset (convenience wrapper). Caller must free(*out_data). */
 int skw_fetch_one(SidKafkaClient *c, const char *topic, int32_t partition, int64_t offset,
                   int64_t *out_offset, void **out_data, uint32_t *out_len);
+int skw_commit_offset(SidKafkaClient *c, const char *group, const char *topic, int32_t partition, int64_t offset);
+int64_t skw_fetch_offset(SidKafkaClient *c, const char *group, const char *topic, int32_t partition);
+int skw_leave_group(SidKafkaClient *c, const char *group, const char *member_id);
 
 #ifdef __cplusplus
 }
@@ -103,7 +108,8 @@ static uint64_t skw_get_u64(const uint8_t *p) {
 }
 
 static void skw_full_topic(const SidKafkaClient *c, const char *topic, char *out, size_t cap) {
-    if (c->ns[0] && strncmp(topic, c->ns, strlen(c->ns)) != 0) {
+    size_t nlen = strlen(c->ns);
+    if (nlen > 0 && !(strncmp(topic, c->ns, nlen) == 0 && topic[nlen] == '.')) {
         snprintf(out, cap, "%s.%s", c->ns, topic);
     } else {
         snprintf(out, cap, "%s", topic);
@@ -117,6 +123,7 @@ static int skw_rpc(SidKafkaClient *c, const uint8_t *req, uint32_t req_len, uint
     if (skw_send_all(c->sock, req, req_len) != 0) return -1;
     if (skw_recv_all(c->sock, hdr, 4) != 0) return -1;
     uint32_t rlen = skw_get_u32(hdr);
+    if (rlen > (32U * 1024U * 1024U)) return -1;
     uint8_t *rbuf = (uint8_t *)malloc(rlen + 1);
     if (!rbuf) return -1;
     if (rlen > 0 && skw_recv_all(c->sock, rbuf, rlen) != 0) {
@@ -274,6 +281,102 @@ int skw_fetch_one(SidKafkaClient *c, const char *topic, int32_t partition, int64
     }
     free(resp);
     return 1;
+}
+
+int64_t skw_produce_batch(SidKafkaClient *c, const char *topic, int32_t partition,
+                          const void *const *ptrs, const uint32_t *lens, uint32_t count) {
+    if (!c || !topic || !ptrs || !lens || count == 0) return -1;
+    char full[256];
+    skw_full_topic(c, topic, full, sizeof(full));
+    uint16_t tlen = (uint16_t)strlen(full);
+    size_t req_len = 1 + 2 + tlen + 4 + 4;
+    for (uint32_t i = 0; i < count; ++i) req_len += 4 + lens[i];
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) return -1;
+    size_t pos = 0;
+    req[pos++] = 0x07;
+    skw_put_u16(req + pos, tlen); pos += 2;
+    memcpy(req + pos, full, tlen); pos += tlen;
+    skw_put_u32(req + pos, (uint32_t)partition); pos += 4;
+    skw_put_u32(req + pos, count); pos += 4;
+    for (uint32_t i = 0; i < count; ++i) {
+        skw_put_u32(req + pos, lens[i]); pos += 4;
+        if (lens[i] > 0 && ptrs[i]) memcpy(req + pos, ptrs[i], lens[i]);
+        pos += lens[i];
+    }
+    uint8_t *resp = NULL; uint32_t rlen = 0;
+    int rc = skw_rpc(c, req, (uint32_t)req_len, &resp, &rlen);
+    free(req);
+    int64_t off = -1;
+    if (rc == 0 && rlen >= 13 && resp[0] == 0x11 && (int32_t)skw_get_u32(resp + 9) == 0) {
+        off = (int64_t)skw_get_u64(resp + 1);
+    }
+    free(resp);
+    return off;
+}
+
+int skw_commit_offset(SidKafkaClient *c, const char *group, const char *topic, int32_t partition, int64_t offset) {
+    if (!c || !group || !topic) return -1;
+    char full[256];
+    skw_full_topic(c, topic, full, sizeof(full));
+    uint16_t glen = (uint16_t)strlen(group), tlen = (uint16_t)strlen(full);
+    uint32_t req_len = 1 + 2 + glen + 2 + tlen + 4 + 8;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) return -1;
+    size_t pos = 0;
+    req[pos++] = 0x0a;
+    skw_put_u16(req + pos, glen); pos += 2; memcpy(req + pos, group, glen); pos += glen;
+    skw_put_u16(req + pos, tlen); pos += 2; memcpy(req + pos, full, tlen); pos += tlen;
+    skw_put_u32(req + pos, (uint32_t)partition); pos += 4;
+    skw_put_u64(req + pos, (uint64_t)offset);
+    uint8_t *resp = NULL; uint32_t rlen = 0;
+    int rc = skw_rpc(c, req, req_len, &resp, &rlen);
+    free(req);
+    int ok = (rc == 0 && rlen >= 5 && resp[0] == 0x1a && (int32_t)skw_get_u32(resp + 1) == 0) ? 0 : -1;
+    free(resp);
+    return ok;
+}
+
+int64_t skw_fetch_offset(SidKafkaClient *c, const char *group, const char *topic, int32_t partition) {
+    if (!c || !group || !topic) return -1;
+    char full[256];
+    skw_full_topic(c, topic, full, sizeof(full));
+    uint16_t glen = (uint16_t)strlen(group), tlen = (uint16_t)strlen(full);
+    uint32_t req_len = 1 + 2 + glen + 2 + tlen + 4;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) return -1;
+    size_t pos = 0;
+    req[pos++] = 0x0b;
+    skw_put_u16(req + pos, glen); pos += 2; memcpy(req + pos, group, glen); pos += glen;
+    skw_put_u16(req + pos, tlen); pos += 2; memcpy(req + pos, full, tlen); pos += tlen;
+    skw_put_u32(req + pos, (uint32_t)partition);
+    uint8_t *resp = NULL; uint32_t rlen = 0;
+    int rc = skw_rpc(c, req, req_len, &resp, &rlen);
+    free(req);
+    int64_t off = 0;
+    if (rc == 0 && rlen >= 13 && resp[0] == 0x1b && (int32_t)skw_get_u32(resp + 9) == 0) {
+        off = (int64_t)skw_get_u64(resp + 1);
+    }
+    free(resp);
+    return off >= 0 ? off : 0;
+}
+
+int skw_leave_group(SidKafkaClient *c, const char *group, const char *member_id) {
+    if (!c || !group || !member_id) return -1;
+    uint16_t glen = (uint16_t)strlen(group), mlen = (uint16_t)strlen(member_id);
+    uint32_t req_len = 1 + 2 + glen + 2 + mlen;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) return -1;
+    size_t pos = 0;
+    req[pos++] = 0x09;
+    skw_put_u16(req + pos, glen); pos += 2; memcpy(req + pos, group, glen); pos += glen;
+    skw_put_u16(req + pos, mlen); pos += 2; memcpy(req + pos, member_id, mlen);
+    uint8_t *resp = NULL; uint32_t rlen = 0;
+    int rc = skw_rpc(c, req, req_len, &resp, &rlen);
+    free(req);
+    int ok = (rc == 0 && rlen >= 5 && resp[0] == 0x19 && (int32_t)skw_get_u32(resp + 1) == 0) ? 0 : -1;
+    free(resp);
+    return ok;
 }
 
 #endif /* SIDKAFKA_IMPLEMENTATION */

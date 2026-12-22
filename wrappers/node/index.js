@@ -7,6 +7,8 @@ const SK_MSG_FETCH = 0x02;
 const SK_MSG_METADATA = 0x03;
 const SK_MSG_CREATE_TOPIC = 0x04;
 const SK_MSG_PRODUCE_BATCH = 0x07;
+const SK_MSG_JOIN_GROUP = 0x08;
+const SK_MSG_LEAVE_GROUP = 0x09;
 const SK_MSG_COMMIT_OFFSET = 0x0a;
 const SK_MSG_FETCH_OFFSET = 0x0b;
 const SK_MSG_API_VERSIONS = 0x0c;
@@ -84,6 +86,7 @@ class SidKafka {
   }
 
   _topic(topic) {
+    if (!topic) throw new SidKafkaError("topic must not be empty");
     if (this.namespace && !topic.startsWith(`${this.namespace}.`)) {
       return `${this.namespace}.${topic}`;
     }
@@ -222,6 +225,9 @@ class SidKafka {
   }
 
   async produceBatch(topic, values, partition = 0) {
+    if (!Array.isArray(values) || values.length === 0) {
+      throw new SidKafkaError("values must be a non-empty array");
+    }
     const hdr = Buffer.allocUnsafe(8);
     hdr.writeInt32BE(partition, 0);
     hdr.writeUInt32BE(values.length, 4);
@@ -239,6 +245,33 @@ class SidKafka {
     const msg = r.str();
     if (err !== 0) throw new SidKafkaError(msg || "produceBatch failed");
     return offset;
+  }
+
+  async joinGroup(group, memberId, topic) {
+    if (!group || !memberId) throw new SidKafkaError("group and memberId must not be empty");
+    const r = await this._request(
+      Buffer.concat([Buffer.from([SK_MSG_JOIN_GROUP]), packStr(group), packStr(memberId), packStr(this._topic(topic))])
+    );
+    r.u8();
+    const err = r.i32();
+    const msg = r.str();
+    if (err !== 0) throw new SidKafkaError(msg || "joinGroup failed");
+    const count = r.u32();
+    const parts = [];
+    for (let i = 0; i < count; i++) parts.push(r.i32());
+    return parts;
+  }
+
+  async leaveGroup(group, memberId) {
+    if (!group || !memberId) throw new SidKafkaError("group and memberId must not be empty");
+    const r = await this._request(
+      Buffer.concat([Buffer.from([SK_MSG_LEAVE_GROUP]), packStr(group), packStr(memberId)])
+    );
+    r.u8();
+    const err = r.i32();
+    const msg = r.str();
+    if (err !== 0) throw new SidKafkaError(msg || "leaveGroup failed");
+    return true;
   }
 
   async commitOffset(group, topic, partition, offset) {

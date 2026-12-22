@@ -15,11 +15,18 @@ import (
 )
 
 const (
-	msgProduce     byte = 0x01
-	msgFetch       byte = 0x02
-	msgCreateTopic byte = 0x04
-	msgAuth        byte = 0x0d
-	msgErrorResp   byte = 0x7f
+	msgProduce      byte = 0x01
+	msgFetch        byte = 0x02
+	msgMetadata     byte = 0x03
+	msgCreateTopic  byte = 0x04
+	msgProduceBatch byte = 0x07
+	msgJoinGroup    byte = 0x08
+	msgLeaveGroup   byte = 0x09
+	msgCommitOffset byte = 0x0a
+	msgFetchOffset  byte = 0x0b
+	msgApiVersions  byte = 0x0c
+	msgAuth         byte = 0x0d
+	msgErrorResp    byte = 0x7f
 )
 
 type Message struct {
@@ -183,6 +190,132 @@ func (c *Client) Fetch(topic string, partition int32, offset int64, maxBytes int
 		msgs = append(msgs, Message{Topic: t, Partition: partition, Offset: moff, Value: val})
 	}
 	return msgs, nil
+}
+
+func (c *Client) ApiVersions() (uint16, uint16, bool, error) {
+	resp, err := c.rpc([]byte{msgApiVersions})
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(resp) < 6 {
+		return 0, 0, false, errors.New("sidkafka: malformed api_versions response")
+	}
+	return binary.BigEndian.Uint16(resp[1:3]), binary.BigEndian.Uint16(resp[3:5]), resp[5] != 0, nil
+}
+
+func (c *Client) ProduceBatch(topic string, partition int32, values [][]byte) (int64, error) {
+	if len(values) == 0 {
+		return -1, errors.New("sidkafka: values must not be empty")
+	}
+	var buf bytes.Buffer
+	buf.WriteByte(msgProduceBatch)
+	writeStr(&buf, c.fullTopic(topic))
+	_ = binary.Write(&buf, binary.BigEndian, partition)
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(values)))
+	for _, v := range values {
+		_ = binary.Write(&buf, binary.BigEndian, uint32(len(v)))
+		buf.Write(v)
+	}
+	resp, err := c.rpc(buf.Bytes())
+	if err != nil {
+		return -1, err
+	}
+	if len(resp) < 13 {
+		return -1, errors.New("sidkafka: malformed produce_batch response")
+	}
+	off := int64(binary.BigEndian.Uint64(resp[1:9]))
+	errCode := int32(binary.BigEndian.Uint32(resp[9:13]))
+	if errCode != 0 {
+		msg, _ := readStr(bytes.NewReader(resp[13:]))
+		return -1, fmt.Errorf("sidkafka: produce_batch failed: %s", msg)
+	}
+	return off, nil
+}
+
+func (c *Client) JoinGroup(group, memberID, topic string) ([]int32, error) {
+	var buf bytes.Buffer
+	buf.WriteByte(msgJoinGroup)
+	writeStr(&buf, group)
+	writeStr(&buf, memberID)
+	writeStr(&buf, c.fullTopic(topic))
+	resp, err := c.rpc(buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	r := bytes.NewReader(resp)
+	_, _ = r.ReadByte()
+	var errCode int32
+	_ = binary.Read(r, binary.BigEndian, &errCode)
+	msg, _ := readStr(r)
+	if errCode != 0 {
+		return nil, fmt.Errorf("sidkafka: join_group failed: %s", msg)
+	}
+	var cnt uint32
+	if err := binary.Read(r, binary.BigEndian, &cnt); err != nil {
+		return nil, err
+	}
+	parts := make([]int32, cnt)
+	for i := uint32(0); i < cnt; i++ {
+		_ = binary.Read(r, binary.BigEndian, &parts[i])
+	}
+	return parts, nil
+}
+
+func (c *Client) LeaveGroup(group, memberID string) error {
+	var buf bytes.Buffer
+	buf.WriteByte(msgLeaveGroup)
+	writeStr(&buf, group)
+	writeStr(&buf, memberID)
+	resp, err := c.rpc(buf.Bytes())
+	if err != nil {
+		return err
+	}
+	if len(resp) < 5 {
+		return errors.New("sidkafka: malformed leave_group response")
+	}
+	if int32(binary.BigEndian.Uint32(resp[1:5])) != 0 {
+		msg, _ := readStr(bytes.NewReader(resp[5:]))
+		return fmt.Errorf("sidkafka: leave_group failed: %s", msg)
+	}
+	return nil
+}
+
+func (c *Client) CommitOffset(group, topic string, partition int32, offset int64) error {
+	var buf bytes.Buffer
+	buf.WriteByte(msgCommitOffset)
+	writeStr(&buf, group)
+	writeStr(&buf, c.fullTopic(topic))
+	_ = binary.Write(&buf, binary.BigEndian, partition)
+	_ = binary.Write(&buf, binary.BigEndian, offset)
+	resp, err := c.rpc(buf.Bytes())
+	if err != nil {
+		return err
+	}
+	if len(resp) < 5 || int32(binary.BigEndian.Uint32(resp[1:5])) != 0 {
+		return errors.New("sidkafka: commit_offset failed")
+	}
+	return nil
+}
+
+func (c *Client) FetchOffset(group, topic string, partition int32) (int64, error) {
+	var buf bytes.Buffer
+	buf.WriteByte(msgFetchOffset)
+	writeStr(&buf, group)
+	writeStr(&buf, c.fullTopic(topic))
+	_ = binary.Write(&buf, binary.BigEndian, partition)
+	resp, err := c.rpc(buf.Bytes())
+	if err != nil {
+		return 0, err
+	}
+	if len(resp) < 13 {
+		return 0, errors.New("sidkafka: malformed fetch_offset response")
+	}
+	off := int64(binary.BigEndian.Uint64(resp[1:9]))
+	errCode := int32(binary.BigEndian.Uint32(resp[9:13]))
+	if errCode != 0 || off < 0 {
+		return 0, nil
+	}
+	return off, nil
 }
 
 func (c *Client) Close() error {
