@@ -62,7 +62,7 @@ int partition_set_replication(Partition *p, int32_t leader, const int32_t *follo
     return 0;
 }
 
-static int append_locked(Partition *p, uint64_t offset, const uint8_t *data, uint32_t len) {
+static int append_noflush_locked(Partition *p, uint64_t offset, const uint8_t *data, uint32_t len, int *out_idx_dirty) {
     PartitionSegment *active = &p->segments[p->segment_count - 1];
     uint64_t rec_size = LOG_REC_HDR_SIZE + (uint64_t)len;
     if (active->log_bytes > 0 && active->log_bytes + rec_size > p->config.max_segment_bytes) {
@@ -78,8 +78,6 @@ static int append_locked(Partition *p, uint64_t offset, const uint8_t *data, uin
 
     if (fwrite(hdr, 1, LOG_REC_HDR_SIZE, p->active_log) != LOG_REC_HDR_SIZE) return -1;
     if (len > 0 && fwrite(data, 1, len, p->active_log) != len) return -1;
-    if (p->config.fsync_on_append) sk_fsync_file(p->active_log);
-    else fflush(p->active_log);
 
     active->log_bytes += rec_size;
     active->last_append_ms = sk_now_ms();
@@ -89,13 +87,29 @@ static int append_locked(Partition *p, uint64_t offset, const uint8_t *data, uin
         part_put_be64(idx_entry, offset);
         part_put_be64(idx_entry + 8, rec_pos);
         if (fwrite(idx_entry, 1, INDEX_ENTRY_SIZE, p->active_index) == INDEX_ENTRY_SIZE) {
-            if (p->config.fsync_on_append) sk_fsync_file(p->active_index);
-            else fflush(p->active_index);
             active->index_bytes += INDEX_ENTRY_SIZE;
             active->last_indexed_pos = rec_pos;
+            if (out_idx_dirty) *out_idx_dirty = 1;
         }
     }
     p->next_offset = offset + 1;
+    return 0;
+}
+
+static void flush_partition_locked(Partition *p, int idx_dirty) {
+    if (p->config.fsync_on_append) {
+        sk_fsync_file(p->active_log);
+        if (idx_dirty) sk_fsync_file(p->active_index);
+    } else {
+        fflush(p->active_log);
+        if (idx_dirty) fflush(p->active_index);
+    }
+}
+
+static int append_locked(Partition *p, uint64_t offset, const uint8_t *data, uint32_t len) {
+    int idx_dirty = 0;
+    if (append_noflush_locked(p, offset, data, len, &idx_dirty) != 0) return -1;
+    flush_partition_locked(p, idx_dirty);
     return 0;
 }
 
@@ -115,6 +129,48 @@ int64_t partition_append_at(Partition *p, uint64_t expected_offset, const uint8_
     int rc = append_locked(p, expected_offset, data, len);
     sk_rwlock_wrunlock(&p->lock);
     return rc == 0 ? (int64_t)expected_offset : -1;
+}
+
+uint32_t partition_append_batch(Partition *p, const uint8_t *const *ptrs, const uint32_t *lens,
+                                uint32_t count, int64_t *out_first_offset) {
+    if (out_first_offset) *out_first_offset = -1;
+    if (!p || !ptrs || !lens || count == 0) return 0;
+    sk_rwlock_wrlock(&p->lock);
+    uint64_t first = p->next_offset;
+    uint32_t done = 0;
+    int idx_dirty = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if ((!ptrs[i] && lens[i] > 0) ||
+            append_noflush_locked(p, p->next_offset, ptrs[i], lens[i], &idx_dirty) != 0) {
+            break;
+        }
+        done++;
+    }
+    if (done > 0) {
+        flush_partition_locked(p, idx_dirty);
+        if (out_first_offset) *out_first_offset = (int64_t)first;
+    }
+    sk_rwlock_wrunlock(&p->lock);
+    return done;
+}
+
+uint32_t partition_append_batch_at(Partition *p, const uint64_t *offs, const uint8_t *const *ptrs,
+                                   const uint32_t *lens, uint32_t count) {
+    if (!p || !offs || !ptrs || !lens || count == 0) return 0;
+    sk_rwlock_wrlock(&p->lock);
+    uint32_t done = 0;
+    int idx_dirty = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (offs[i] < p->next_offset) { done++; continue; }
+        if ((!ptrs[i] && lens[i] > 0) ||
+            append_noflush_locked(p, offs[i], ptrs[i], lens[i], &idx_dirty) != 0) {
+            break;
+        }
+        done++;
+    }
+    if (done > 0) flush_partition_locked(p, idx_dirty);
+    sk_rwlock_wrunlock(&p->lock);
+    return done;
 }
 
 int partition_enforce_retention(Partition *p) {

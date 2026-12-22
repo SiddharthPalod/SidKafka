@@ -56,6 +56,10 @@ void partition_destroy(Partition *p);
 int partition_set_replication(Partition *p, int32_t leader, const int32_t *followers, size_t follower_count);
 int64_t partition_append(Partition *p, const uint8_t *data, uint32_t len);
 int64_t partition_append_at(Partition *p, uint64_t expected_offset, const uint8_t *data, uint32_t len);
+uint32_t partition_append_batch(Partition *p, const uint8_t *const *ptrs, const uint32_t *lens,
+                                uint32_t count, int64_t *out_first_offset);
+uint32_t partition_append_batch_at(Partition *p, const uint64_t *offs, const uint8_t *const *ptrs,
+                                   const uint32_t *lens, uint32_t count);
 
 /* Caller must free returned messages via partition_free_messages(). */
 int partition_read(Partition *p, uint64_t offset, uint32_t max_bytes,

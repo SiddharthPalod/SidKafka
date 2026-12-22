@@ -120,18 +120,37 @@ int zk_get_data_batch(ZkClient *c, const char **paths, char **out_values, size_t
         }
         sk_mutex_unlock(&c->resp_lock);
 
-        sk_mutex_lock(&c->send_lock);
+        uint8_t stack_out[4096];
+        uint8_t *out_buf = stack_out;
+        size_t out_cap = sizeof(stack_out), out_pos = 0;
         int send_ok = 1;
         for (size_t i = 0; i < chunk; ++i) {
             ProtocolBuffer b;
             proto_buf_init(&b);
             proto_put_u8(&b, ZK_OP_GET); proto_put_u32(&b, rids[i]);
             proto_put_string(&b, paths[done + i]); proto_put_u8(&b, 0);
-            if (proto_send_frame(c->sock, &b) != 0) send_ok = 0;
+            size_t frame_bytes = 4 + b.length;
+            if (out_pos + frame_bytes > out_cap) {
+                size_t ncap = out_cap * 2;
+                if (ncap < out_pos + frame_bytes) ncap = out_pos + frame_bytes;
+                uint8_t *tmp = (out_buf == stack_out) ? (uint8_t *)malloc(ncap) : (uint8_t *)realloc(out_buf, ncap);
+                if (!tmp) { freeProtocolBuffer(&b); send_ok = 0; break; }
+                if (out_buf == stack_out) memcpy(tmp, stack_out, out_pos);
+                out_buf = tmp; out_cap = ncap;
+            }
+            uint32_t flen = (uint32_t)b.length;
+            out_buf[out_pos]     = (uint8_t)((flen >> 24) & 0xff);
+            out_buf[out_pos + 1] = (uint8_t)((flen >> 16) & 0xff);
+            out_buf[out_pos + 2] = (uint8_t)((flen >> 8) & 0xff);
+            out_buf[out_pos + 3] = (uint8_t)(flen & 0xff);
+            memcpy(out_buf + out_pos + 4, proto_buf_cdata(&b), b.length);
+            out_pos += frame_bytes;
             freeProtocolBuffer(&b);
-            if (!send_ok) break;
         }
+        sk_mutex_lock(&c->send_lock);
+        if (send_ok && out_pos > 0 && sk_send_all(c->sock, out_buf, out_pos) != 0) send_ok = 0;
         sk_mutex_unlock(&c->send_lock);
+        if (out_buf != stack_out) free(out_buf);
 
         sk_mutex_lock(&c->resp_lock);
         int ok = send_ok;

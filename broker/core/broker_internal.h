@@ -5,6 +5,15 @@
 
 #define BROKER_WORKER_THREADS 8
 #define BROKER_CONN_QUEUE_CAP 256
+#define BROKER_PEER_POOL_CAP 32
+
+typedef struct {
+    char host[128];
+    uint16_t port;
+    sk_socket_t sock;
+    sk_mutex_t io_lock;
+    int in_use;
+} BrokerPeerConn;
 
 typedef struct {
     int32_t id;
@@ -71,6 +80,8 @@ struct SimpleKafkaBroker {
     size_t q_count;
     sk_mutex_t q_lock;
     sk_cond_t q_not_empty;
+    sk_mutex_t peer_lock;
+    BrokerPeerConn peer_conns[BROKER_PEER_POOL_CAP];
     BrokerMetrics metrics;
 };
 
@@ -100,6 +111,7 @@ void bk_handle_fetch(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req
 void bk_handle_metadata(SimpleKafkaBroker *b, sk_socket_t sock);
 void bk_handle_create_topic(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req, const ProtocolBuffer *raw);
 void bk_handle_replicate(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req);
+void bk_handle_replicate_batch(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req);
 void bk_handle_topic_notification(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req);
 
 /* Consumer Group Coordinator (BrokerGroup.c) */

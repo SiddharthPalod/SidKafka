@@ -94,100 +94,90 @@ done:
     return 0;
 }
 
-typedef struct {
-    size_t seg_idx;
-    uint64_t rec_offset;
-    uint64_t payload_pos;
-    uint32_t length;
-} FetchSlice;
-
 int partition_sendfile_fetch(Partition *p, uint64_t offset, uint32_t max_bytes, sk_socket_t sock) {
     if (!p) return -1;
     sk_rwlock_rdlock(&p->lock);
     if (p->segment_count == 0 || offset >= p->next_offset) {
         sk_rwlock_rdunlock(&p->lock);
-        ProtocolBuffer empty;
-        if (encodeFetchResponse(&empty, NULL, 0, 0, "") != 0) return -1;
-        int rc = proto_send_frame(sock, &empty);
-        freeProtocolBuffer(&empty);
-        return rc;
+        uint8_t empty_resp[15] = {0};
+        part_put_be32(empty_resp, 11);
+        empty_resp[4] = SK_MSG_FETCH_RESPONSE;
+        return sk_send_all(sock, empty_resp, sizeof(empty_resp));
     }
 
     size_t seg_idx = find_segment_index(p, offset);
-    uint32_t bytes_planned = 0, count = 0, cap = 32;
-    FetchSlice stack_slices[32], *slices = stack_slices;
-    int heap_slices = 0;
+    uint32_t resp_cap = (max_bytes > 0 && max_bytes <= (4U * 1024U * 1024U)) ? (max_bytes + 8192U) : (128U * 1024U);
+    if (resp_cap < 16384U) resp_cap = 16384U;
+    uint8_t *resp = (uint8_t *)malloc(resp_cap);
+    if (!resp) { sk_rwlock_rdunlock(&p->lock); return -1; }
+
+    /* Reserve 15 bytes: [4B frame_len][1B op][4B err=0][2B msg_len=0][4B count] */
+    memset(resp, 0, 15);
+    resp[4] = SK_MSG_FETCH_RESPONSE;
+    uint32_t resp_pos = 15, count = 0, bytes_planned = 0;
 
     for (size_t s = seg_idx; s < p->segment_count; ++s) {
         const PartitionSegment *seg = &p->segments[s];
         uint64_t pos = (s == seg_idx) ? find_position_in_index(seg, offset) : 0;
+        if (pos >= seg->log_bytes) continue;
+
         FILE *lf = fopen(seg->log_path, "rb");
-        if (!lf) break;
+        if (!lf) continue;
+        uint64_t avail = seg->log_bytes - pos;
+        uint64_t to_read = avail;
+        if (max_bytes > 0) {
+            uint64_t budget = (uint64_t)(max_bytes - bytes_planned) + 8192ULL;
+            if (to_read > budget) to_read = budget;
+        }
+        if (to_read > SK_PROTO_MAX_FRAME) to_read = SK_PROTO_MAX_FRAME;
 
-        uint8_t hdr[LOG_REC_HDR_SIZE];
-        while (pos + LOG_REC_HDR_SIZE <= seg->log_bytes) {
-            if (sk_pread_file(lf, pos, hdr, LOG_REC_HDR_SIZE) != 0) break;
-            uint64_t rec_off = part_get_be64(hdr);
-            uint32_t rec_len = part_get_be32(hdr + 8);
-            if (pos + LOG_REC_HDR_SIZE + rec_len > seg->log_bytes) break;
-            uint64_t payload_pos = pos + LOG_REC_HDR_SIZE;
-            pos = payload_pos + rec_len;
-            if (rec_off < offset) continue;
-            if (max_bytes > 0 && count > 0 && bytes_planned + rec_len > max_bytes) { fclose(lf); goto send_slices; }
-
-            if (count == cap) {
-                uint32_t ncap = cap * 2;
-                FetchSlice *arr = (FetchSlice *)malloc((size_t)ncap * sizeof(*arr));
-                if (!arr) {
-                    fclose(lf); if (heap_slices) free(slices); sk_rwlock_rdunlock(&p->lock); return -1;
-                }
-                memcpy(arr, slices, count * sizeof(*arr));
-                if (heap_slices) free(slices);
-                slices = arr; heap_slices = 1; cap = ncap;
-            }
-            slices[count++] = (FetchSlice){ s, rec_off, payload_pos, rec_len };
-            bytes_planned += rec_len;
-            if (max_bytes > 0 && bytes_planned >= max_bytes) { fclose(lf); goto send_slices; }
+        uint8_t *chunk = (uint8_t *)malloc((size_t)to_read);
+        if (!chunk) { fclose(lf); break; }
+        if (sk_pread_file(lf, pos, chunk, (size_t)to_read) != 0) {
+            free(chunk); fclose(lf); break;
         }
         fclose(lf);
-    }
 
-send_slices:;
-    uint64_t frame_len = 1ULL + 4ULL + 2ULL + 4ULL;
-    for (uint32_t i = 0; i < count; ++i) frame_len += 12ULL + slices[i].length;
-    if (frame_len > SK_PROTO_MAX_FRAME) {
-        if (heap_slices) free(slices); sk_rwlock_rdunlock(&p->lock); return -1;
-    }
-
-    uint8_t resp_hdr[15] = {0};
-    part_put_be32(resp_hdr, (uint32_t)frame_len);
-    resp_hdr[4] = SK_MSG_FETCH_RESPONSE;
-    part_put_be32(resp_hdr + 11, count);
-    if (sk_send_all(sock, resp_hdr, sizeof(resp_hdr)) != 0) {
-        if (heap_slices) free(slices); sk_rwlock_rdunlock(&p->lock); return -1;
-    }
-
-    FILE *cur_file = NULL;
-    size_t cur_seg = SIZE_MAX;
-    int rc = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (slices[i].seg_idx != cur_seg) {
-            if (cur_file) fclose(cur_file);
-            cur_seg = slices[i].seg_idx;
-            cur_file = fopen(p->segments[cur_seg].log_path, "rb");
-            if (!cur_file) { rc = -1; break; }
+        size_t cpos = 0;
+        while (cpos + LOG_REC_HDR_SIZE <= (size_t)to_read) {
+            uint64_t rec_off = part_get_be64(chunk + cpos);
+            uint32_t rec_len = part_get_be32(chunk + cpos + 8);
+            if (cpos + LOG_REC_HDR_SIZE + rec_len > (size_t)to_read) break;
+            const uint8_t *payload = chunk + cpos + LOG_REC_HDR_SIZE;
+            cpos += LOG_REC_HDR_SIZE + rec_len;
+            if (rec_off < offset) continue;
+            if (max_bytes > 0 && count > 0 && bytes_planned + rec_len > max_bytes) {
+                free(chunk); goto done_scan;
+            }
+            if ((uint64_t)resp_pos + 12ULL + rec_len > SK_PROTO_MAX_FRAME) {
+                free(chunk); goto done_scan;
+            }
+            while (resp_pos + 12U + rec_len > resp_cap) {
+                uint32_t ncap = resp_cap * 2U;
+                if (ncap < resp_pos + 12U + rec_len) ncap = resp_pos + 12U + rec_len;
+                uint8_t *tmp = (uint8_t *)realloc(resp, ncap);
+                if (!tmp) { free(chunk); free(resp); sk_rwlock_rdunlock(&p->lock); return -1; }
+                resp = tmp; resp_cap = ncap;
+            }
+            part_put_be64(resp + resp_pos, rec_off);
+            part_put_be32(resp + resp_pos + 8, rec_len);
+            if (rec_len > 0) memcpy(resp + resp_pos + 12, payload, rec_len);
+            resp_pos += 12U + rec_len;
+            bytes_planned += rec_len;
+            count++;
+            if (max_bytes > 0 && bytes_planned >= max_bytes) {
+                free(chunk); goto done_scan;
+            }
         }
-        uint8_t rec_meta[12];
-        part_put_be64(rec_meta, slices[i].rec_offset);
-        part_put_be32(rec_meta + 8, slices[i].length);
-        if (sk_send_all(sock, rec_meta, sizeof(rec_meta)) != 0 ||
-            (slices[i].length > 0 && sk_sendfile(sock, cur_file, slices[i].payload_pos, slices[i].length) != 0)) {
-            rc = -1; break;
-        }
+        free(chunk);
     }
-    if (cur_file) fclose(cur_file);
-    if (heap_slices) free(slices);
+
+done_scan:
     sk_rwlock_rdunlock(&p->lock);
+    part_put_be32(resp, resp_pos - 4U);
+    part_put_be32(resp + 11, count);
+    int rc = sk_send_all(sock, resp, resp_pos);
+    free(resp);
     return rc;
 }
 

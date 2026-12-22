@@ -6,73 +6,54 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
-add_library(sidkafka_core STATIC
+set(SIDKAFKA_COMMON_SOURCES
     common/platform.c
     common/platform_net.c
     common/platform_sync.c
     common/metrics.c
-    broker/BrokerInfo.c
-    broker/Protocol.c
-    broker/ProtocolEncode.c
-    broker/ProtocolDecode.c
-    broker/TieredStorage.c
-    broker/Partition.c
-    broker/PartitionSegment.c
-    broker/PartitionRead.c
-    broker/KRaft.c
-    broker/KRaftConsensus.c
-    broker/ZkStore.c
-    broker/ZkWatch.c
-    broker/ZkWal.c
-    broker/ZkRpc.c
-    broker/Zookeeper.c
-    broker/ZkClientNet.c
-    broker/ZkClientOps.c
-    broker/Zookeeper_Client.c
-    broker/BrokerMetaZk.c
-    broker/BrokerMetaKraft.c
-    broker/BrokerGroup.c
-    broker/BrokerDataRpc.c
-    broker/SimpleKafkaBroker.c
+)
+
+set(SIDKAFKA_BROKER_SOURCES
+    broker/core/BrokerInfo.c
+    broker/core/BrokerMetaZk.c
+    broker/core/BrokerMetaKraft.c
+    broker/core/BrokerGroup.c
+    broker/core/BrokerDataRpc.c
+    broker/core/SimpleKafkaBroker.c
+    broker/protocol/Protocol.c
+    broker/protocol/ProtocolEncode.c
+    broker/protocol/ProtocolDecode.c
+    broker/partition/TieredStorage.c
+    broker/partition/Partition.c
+    broker/partition/PartitionSegment.c
+    broker/partition/PartitionRead.c
+    broker/kraft/KRaft.c
+    broker/kraft/KRaftConsensus.c
+    broker/zookeeper/server/ZkStore.c
+    broker/zookeeper/server/ZkWatch.c
+    broker/zookeeper/server/ZkWal.c
+    broker/zookeeper/server/ZkRpc.c
+    broker/zookeeper/server/Zookeeper.c
+    broker/zookeeper/client/ZkClientNet.c
+    broker/zookeeper/client/ZkClientOps.c
+    broker/zookeeper/client/Zookeeper_Client.c
+)
+
+set(SIDKAFKA_CLIENT_SOURCES
     client/SimpleKafkaClient.c
     client/Producer.c
     client/Consumer.c
     client/Streams.c
 )
 
-add_library(sidkafka SHARED
-    common/platform.c
-    common/platform_net.c
-    common/platform_sync.c
-    common/metrics.c
-    broker/BrokerInfo.c
-    broker/Protocol.c
-    broker/ProtocolEncode.c
-    broker/ProtocolDecode.c
-    broker/TieredStorage.c
-    broker/Partition.c
-    broker/PartitionSegment.c
-    broker/PartitionRead.c
-    broker/KRaft.c
-    broker/KRaftConsensus.c
-    broker/ZkStore.c
-    broker/ZkWatch.c
-    broker/ZkWal.c
-    broker/ZkRpc.c
-    broker/Zookeeper.c
-    broker/ZkClientNet.c
-    broker/ZkClientOps.c
-    broker/Zookeeper_Client.c
-    broker/BrokerMetaZk.c
-    broker/BrokerMetaKraft.c
-    broker/BrokerGroup.c
-    broker/BrokerDataRpc.c
-    broker/SimpleKafkaBroker.c
-    client/SimpleKafkaClient.c
-    client/Producer.c
-    client/Consumer.c
-    client/Streams.c
+set(SIDKAFKA_SOURCES
+    ${SIDKAFKA_COMMON_SOURCES}
+    ${SIDKAFKA_BROKER_SOURCES}
+    ${SIDKAFKA_CLIENT_SOURCES}
 )
+
+add_library(sidkafka_core STATIC ${SIDKAFKA_SOURCES})
+add_library(sidkafka SHARED ${SIDKAFKA_SOURCES})
 
 target_include_directories(sidkafka_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(sidkafka PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

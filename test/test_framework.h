@@ -41,6 +41,7 @@ static int g_current_failed = 0;
     g_tests_run++; \
     g_current_failed = 0; \
     printf("[RUN ] %s\n", #fn); \
+    fflush(stdout); \
     fn(); \
     if (g_current_failed) { \
         g_tests_failed++; \

@@ -46,15 +46,17 @@ int zk_client_connect(ZkClient *c) {
 }
 
 void zk_client_close(ZkClient *c) {
-    if (!c || !c->connected) return;
+    if (!c) return;
+    int was_running = c->connected || c->running;
     c->running = 0;
     c->connected = 0;
-    if (c->sock != SK_INVALID_SOCKET) { sk_socket_close(c->sock); c->sock = SK_INVALID_SOCKET; }
+    if (!was_running) return;
     sk_mutex_lock(&c->evt_lock);
     sk_cond_broadcast(&c->evt_cond);
     sk_mutex_unlock(&c->evt_lock);
-    sk_thread_join(c->reader_thread);
-    sk_thread_join(c->watch_thread);
+    if (c->reader_thread) { sk_thread_join(c->reader_thread); c->reader_thread = 0; }
+    if (c->watch_thread) { sk_thread_join(c->watch_thread); c->watch_thread = 0; }
+    if (c->sock != SK_INVALID_SOCKET) { sk_socket_close(c->sock); c->sock = SK_INVALID_SOCKET; }
 }
 
 void zk_client_destroy(ZkClient *c) {

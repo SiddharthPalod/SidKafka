@@ -8,29 +8,29 @@ A from-scratch, low-bloat C11 implementation of **Apache Kafka** and **Apache Zo
 
 ### 1. Dual Metadata Mode: Classical ZooKeeper vs. Modern KRaft
 - **Classical ZooKeeper Mode (`BROKER_MODE_ZOOKEEPER`)**:
-  - Uses an embedded from-scratch TCP ZooKeeper server ([Zookeeper.c](sidkafka/broker/Zookeeper.c)) and async watch client ([Zookeeper_Client.c](sidkafka/broker/Zookeeper_Client.c)).
+  - Uses an embedded from-scratch TCP ZooKeeper server ([Zookeeper.c](broker/zookeeper/server/Zookeeper.c)) and async watch client ([Zookeeper_Client.c](broker/zookeeper/client/Zookeeper_Client.c)).
   - Brokers register ephemerally under `/brokers/ids/<id>`, elect a controller via `/controller`, watch `/brokers/ids` for broker failures, and rebalance partition leaders automatically.
 - **Modern KRaft Mode (`BROKER_MODE_KRAFT`)**:
-  - Removes the external ZooKeeper dependency using an internal Raft consensus log ([KRaft.c](sidkafka/broker/KRaft.c)).
+  - Removes the external ZooKeeper dependency using an internal Raft consensus log ([KRaft.c](broker/kraft/KRaft.c)).
   - Supports `KRAFT_FOLLOWER`, `KRAFT_CANDIDATE`, and `KRAFT_LEADER` roles, randomized election timeouts, heartbeats, and majority-quorum metadata commits (`TOPIC_CREATE`, `PART_STATE`) multiplexed over the broker's TCP port.
 
 ### 2. Segmented Append-Only Log & Tiered Storage
-- **Segmented Log + Sparse Index ([Partition.c](sidkafka/broker/Partition.c))**:
+- **Segmented Log + Sparse Index ([Partition.c](broker/partition/Partition.c))**:
   - Each partition writes sequentially to 20-digit zero-padded `.log` segments (with 16-byte record headers containing offset, payload length, and IEEE 802.3 CRC32) paired with `.index` sparse index files (16-byte `offset + position` entries).
   - Lookups use $O(\log S)$ segment binary search + $O(\log I)$ sparse index binary search, protected by `sk_rwlock_t` for concurrent readers and exclusive writers.
   - Startup recovery validates record CRCs and safely ignores torn tails.
-- **Disaggregated / Tiered Object Storage ([TieredStorage.c](sidkafka/broker/TieredStorage.c))**:
+- **Disaggregated / Tiered Object Storage ([TieredStorage.c](broker/partition/TieredStorage.c))**:
   - When `local_retention_segments` is configured, retired cold segments are offloaded to `TieredStorage` and deleted from local hot disk while `partition_read` transparently replays across both tiered and hot segments.
 
 ### 3. Binary Wire Protocol & C Optimizations
-- **Small Buffer Optimization (SBO) ([Protocol.c](sidkafka/broker/Protocol.c))**:
+- **Small Buffer Optimization (SBO) ([Protocol.c](broker/protocol/Protocol.c))**:
   - `ProtocolBuffer` embeds a 512-byte inline stack buffer (`SK_PROTO_INLINE_CAP`), avoiding `malloc`/`free` on typical RPCs and only promoting to heap when payloads exceed 512 bytes.
   - All TCP frames use big-endian 4-byte length-prefixed framing (`proto_send_frame` / `proto_recv_frame`).
 - **Keep-Alive Connection Pooling, Consumer Groups & Streams API ([SimpleKafkaClient.c](client/SimpleKafkaClient.c), [Consumer.c](client/Consumer.c), [Streams.c](client/Streams.c))**:
   - `SimpleKafkaClient` caches persistent `TCP_NODELAY` sockets per broker and supports `kafka_client_send_batch` (`SK_MSG_PRODUCE_BATCH`) to amortize RPC round-trips.
   - **Consumer Groups**: Broker-side Group Coordinator (`JOIN_GROUP`, `LEAVE_GROUP`, `COMMIT_OFFSET`, `FETCH_OFFSET`) with balanced round-robin partition assignment and durable `__consumer_offsets.dat` persistence.
   - **C Streams API**: Lightweight functional pipeline (`sk_stream_create`, `sk_stream_filter`, `sk_stream_map`, `sk_stream_for_each`, `sk_stream_to`) backed by Consumer Groups.
-- **Live Broker Observability ([metrics.c](sidkafka/common/metrics.c))**:
+- **Live Broker Observability ([metrics.c](common/metrics.c))**:
   - Tracks total/per-RPC counts, bytes/messages produced & fetched, RPS, and power-of-2 microsecond latency histogram percentiles (`p50`, `p95`, `p99`, `min`, `max`).
 
 ### 4. Modern ZooKeeper (3.5–3.6+) & Performance Optimizations
@@ -63,9 +63,15 @@ SidKafka/
 ├── CMakeLists.txt
 ├── include/          # Public C headers (platform, protocol, partition, kraft, zookeeper, client, metrics)
 ├── common/           # Cross-platform FS/CRC (platform.c), net (platform_net.c), sync (platform_sync.c), metrics.c
-├── broker/           # Modular SRP components: Broker*, Protocol*, Partition*, KRaft*, ZkStore/Watch/Wal/Rpc/Client*, TieredStorage
+├── broker/
+│   ├── core/       # Broker lifecycle, metadata sync, group coordinator, data RPCs
+│   ├── protocol/   # Binary wire protocol codec & SBO buffer
+│   ├── partition/  # Segmented append-only log, sparse index, tiered storage
+│   ├── kraft/      # KRaft consensus log & leader election
+│   └── zookeeper/  # Embedded ZK server (server/) & async watch client (client/)
 ├── client/           # SimpleKafkaClient, Producer, Consumer, Streams
 ├── wrappers/         # Zero-dependency drop-in wrappers (python, node, c, java, go)
+├── tools/visualizer/ # Live web visualizer connected to the C broker & disk segments
 ├── src/main.c        # Server (start/--server), healthcheck, version, and demo (--demo) entry point
 ├── src/live_client.c # Standalone async gibberish producer + consumer client
 └── test/             # Unit, integration, and benchmark suites (test_*.c, bench_kafka.c, test.md)

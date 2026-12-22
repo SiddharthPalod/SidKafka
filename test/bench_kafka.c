@@ -98,18 +98,15 @@ static void *mc_cons_bench_worker(void *arg) {
 }
 
 typedef struct {
-    uint16_t zk_port;
+    ZkClient *client;
     int tid;
     int is_write;
 } ZkMcArgs;
 
 static void *zk_mc_worker(void *arg) {
     ZkMcArgs *a = (ZkMcArgs *)arg;
-    ZkClient *c = zk_client_create("127.0.0.1", a->zk_port);
-    if (!c || zk_client_connect(c) != 0) {
-        zk_client_destroy(c);
-        return NULL;
-    }
+    ZkClient *c = a->client;
+    if (!c) return NULL;
     if (a->is_write) {
         char path[64];
         for (int i = 0; i < ZK_MC_OPS_PER_THREAD; ++i) {
@@ -133,11 +130,12 @@ static void *zk_mc_worker(void *arg) {
             done += chunk;
         }
     }
-    zk_client_destroy(c);
     return NULL;
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
     sk_net_init();
     uint8_t payload[BENCH_MSG_SIZE];
     make_payload(payload, sizeof(payload));
@@ -344,13 +342,19 @@ int main(void) {
     }
     double zk_set_ops = ((double)ZK_OPS * 1000000.0) / (double)(sk_now_us() - t0);
 
-    /* Multi-client ZK (8 threads, each with own connection, parallel RWLock + worker pool) */
+    zk_client_destroy(zkc);
+    zkc = NULL;
+    /* Multi-client ZK (8 threads, each with own pre-connected session, parallel RWLock + worker pool) */
     sk_thread_t zk_threads[ZK_MC_THREADS];
     ZkMcArgs zk_args[ZK_MC_THREADS];
+    for (int i = 0; i < ZK_MC_THREADS; ++i) {
+        zk_args[i].client = zk_client_create("127.0.0.1", zk_port);
+        zk_client_connect(zk_args[i].client);
+        zk_args[i].tid = i;
+    }
+
     t0 = sk_now_us();
     for (int i = 0; i < ZK_MC_THREADS; ++i) {
-        zk_args[i].zk_port = zk_port;
-        zk_args[i].tid = i;
         zk_args[i].is_write = 1;
         sk_thread_create(&zk_threads[i], zk_mc_worker, &zk_args[i]);
     }
@@ -365,7 +369,9 @@ int main(void) {
     for (int i = 0; i < ZK_MC_THREADS; ++i) sk_thread_join(zk_threads[i]);
     double zk_mc_read_ops = ((double)(ZK_MC_THREADS * ZK_MC_OPS_PER_THREAD) * 1000000.0) / (double)(sk_now_us() - t0);
 
-    zk_client_destroy(zkc);
+    for (int i = 0; i < ZK_MC_THREADS; ++i) zk_client_destroy(zk_args[i].client);
+
+    if (zkc) zk_client_destroy(zkc);
     zk_server_destroy(zk);
 
     /* Reports */

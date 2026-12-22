@@ -20,26 +20,97 @@ static void send_produce_resp(sk_socket_t sock, int64_t off, int32_t err, const 
     }
 }
 
-static void forward_to_broker(const BrokerInfo *target, const ProtocolBuffer *req, sk_socket_t client_sock) {
-    sk_socket_t s = sk_tcp_connect(target->host, target->port, 2000);
-    if (s == SK_INVALID_SOCKET) {
-        sendErrorResponse(client_sock, "Failed to reach target broker");
-        return;
+static BrokerPeerConn *get_peer_slot(SimpleKafkaBroker *b, const char *host, uint16_t port) {
+    BrokerPeerConn *slot = NULL;
+    sk_mutex_lock(&b->peer_lock);
+    for (int i = 0; i < BROKER_PEER_POOL_CAP; ++i) {
+        if (b->peer_conns[i].in_use && b->peer_conns[i].port == port &&
+            strcmp(b->peer_conns[i].host, host) == 0) {
+            slot = &b->peer_conns[i];
+            break;
+        }
     }
+    if (!slot) {
+        for (int i = 0; i < BROKER_PEER_POOL_CAP; ++i) {
+            if (!b->peer_conns[i].in_use) {
+                slot = &b->peer_conns[i];
+                slot->in_use = 1;
+                snprintf(slot->host, sizeof(slot->host), "%s", host);
+                slot->port = port;
+                slot->sock = SK_INVALID_SOCKET;
+                break;
+            }
+        }
+    }
+    sk_mutex_unlock(&b->peer_lock);
+    return slot;
+}
+
+static int peer_pool_rpc(SimpleKafkaBroker *b, const char *host, uint16_t port,
+                         const ProtocolBuffer *req, ProtocolBuffer *out_resp) {
+    BrokerPeerConn *slot = get_peer_slot(b, host, port);
+    if (!slot) {
+        sk_socket_t s = sk_tcp_connect(host, port, 1500);
+        if (s == SK_INVALID_SOCKET) return -1;
+        sk_socket_set_nodelay(s, 1);
+        int ok = (proto_send_frame(s, req) == 0 && proto_recv_frame(s, out_resp) == 0) ? 0 : -1;
+        sk_socket_close(s);
+        return ok;
+    }
+
+    sk_mutex_lock(&slot->io_lock);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (slot->sock == SK_INVALID_SOCKET) {
+            slot->sock = sk_tcp_connect(slot->host, slot->port, 1500);
+            if (slot->sock == SK_INVALID_SOCKET) {
+                sk_mutex_unlock(&slot->io_lock);
+                return -1;
+            }
+            sk_socket_set_nodelay(slot->sock, 1);
+        }
+        if (proto_send_frame(slot->sock, req) == 0 && proto_recv_frame(slot->sock, out_resp) == 0) {
+            sk_mutex_unlock(&slot->io_lock);
+            return 0;
+        }
+        sk_socket_close(slot->sock);
+        slot->sock = SK_INVALID_SOCKET;
+    }
+    sk_mutex_unlock(&slot->io_lock);
+    return -1;
+}
+
+static void forward_to_broker(SimpleKafkaBroker *b, const BrokerInfo *target, const ProtocolBuffer *req, sk_socket_t client_sock) {
     ProtocolBuffer resp;
-    if (proto_send_frame(s, req) == 0 && proto_recv_frame(s, &resp) == 0) {
+    if (peer_pool_rpc(b, target->host, target->port, req, &resp) == 0) {
         proto_send_frame(client_sock, &resp);
         freeProtocolBuffer(&resp);
     } else {
         sendErrorResponse(client_sock, "Forwarded request failed");
     }
-    sk_socket_close(s);
 }
 
 static void replicate_batch_to_followers(SimpleKafkaBroker *b, const char *topic, int32_t part_id,
                                          const int32_t *followers, size_t fcnt,
                                          const uint64_t *offs, const uint8_t *const *ptrs,
                                          const uint32_t *lens, uint32_t count) {
+    if (fcnt == 0 || count == 0) return;
+
+    ProtocolBuffer rreq;
+    proto_buf_init(&rreq);
+    int enc_ok = (proto_put_u8(&rreq, SK_MSG_REPLICATE_BATCH) &&
+                  proto_put_string(&rreq, topic) &&
+                  proto_put_u32(&rreq, (uint32_t)part_id) &&
+                  proto_put_u32(&rreq, count));
+    for (uint32_t r = 0; r < count && enc_ok; ++r) {
+        enc_ok = proto_put_u64(&rreq, offs[r]) &&
+                 proto_put_u32(&rreq, lens[r]) &&
+                 (lens[r] == 0 || proto_put_bytes(&rreq, ptrs[r], lens[r]));
+    }
+    if (!enc_ok) {
+        freeProtocolBuffer(&rreq);
+        return;
+    }
+
     for (size_t fi = 0; fi < fcnt; ++fi) {
         BrokerInfo peer = {0};
         int found = 0;
@@ -49,19 +120,12 @@ static void replicate_batch_to_followers(SimpleKafkaBroker *b, const char *topic
         sk_mutex_unlock(&b->meta_lock);
         if (!found) continue;
 
-        sk_socket_t fs = sk_tcp_connect(peer.host, peer.port, 1000);
-        if (fs == SK_INVALID_SOCKET) continue;
-        for (uint32_t r = 0; r < count; ++r) {
-            ProtocolBuffer rreq;
-            if (encodeReplicateRequest(&rreq, topic, part_id, (int64_t)offs[r], ptrs[r], lens[r]) == 0 &&
-                proto_send_frame(fs, &rreq) == 0) {
-                ProtocolBuffer rresp;
-                if (proto_recv_frame(fs, &rresp) == 0) freeProtocolBuffer(&rresp);
-            }
-            freeProtocolBuffer(&rreq);
+        ProtocolBuffer rresp;
+        if (peer_pool_rpc(b, peer.host, peer.port, &rreq, &rresp) == 0) {
+            freeProtocolBuffer(&rresp);
         }
-        sk_socket_close(fs);
     }
+    freeProtocolBuffer(&rreq);
 }
 
 /* Resolves local partition if this broker is leader; forwards or replies with error otherwise. */
@@ -81,7 +145,7 @@ static int resolve_leader_partition(SimpleKafkaBroker *b, sk_socket_t sock, cons
         BrokerInfo leader_copy = {0};
         int has_leader = leader ? (leader_copy = *leader, 1) : 0;
         sk_mutex_unlock(&b->meta_lock);
-        if (has_leader) forward_to_broker(&leader_copy, raw, sock);
+        if (has_leader) forward_to_broker(b, &leader_copy, raw, sock);
         else send_produce_resp(sock, -1, -1, "Leader unavailable");
         return -1;
     }
@@ -150,36 +214,33 @@ uint32_t bk_handle_produce_batch(SimpleKafkaBroker *b, sk_socket_t sock, Protoco
         return 0;
     }
 
-    int64_t first_offset = -1;
-    uint32_t appended = 0, rep_cnt = 0;
-    const uint8_t *rep_ptrs[256];
-    uint32_t rep_lens[256];
-    uint64_t rep_offs[256];
+    const uint8_t **ptrs = (const uint8_t **)malloc(count * sizeof(*ptrs));
+    uint32_t *lens = (uint32_t *)malloc(count * sizeof(*lens));
+    uint64_t *offs = (fcnt > 0) ? (uint64_t *)malloc(count * sizeof(*offs)) : NULL;
+    if (!ptrs || !lens || (fcnt > 0 && !offs)) {
+        free(ptrs); free(lens); free(offs); free(topic_name);
+        send_produce_resp(sock, -1, -1, "Out of memory");
+        return 0;
+    }
 
+    uint32_t parsed = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t mlen = 0;
         if (!proto_get_u32(req, &mlen) || mlen > req->length - req->position) break;
-        const uint8_t *mptr = proto_buf_cdata(req) + req->position;
+        ptrs[parsed] = proto_buf_cdata(req) + req->position;
+        lens[parsed] = mlen;
         req->position += mlen;
-        int64_t off = partition_append(part, mptr, mlen);
-        if (off < 0) break;
-        if (first_offset < 0) first_offset = off;
-        if (fcnt > 0) {
-            rep_ptrs[rep_cnt] = mptr;
-            rep_lens[rep_cnt] = mlen;
-            rep_offs[rep_cnt] = (uint64_t)off;
-            rep_cnt++;
-            if (rep_cnt == 256) {
-                replicate_batch_to_followers(b, topic_name, part_id, followers, fcnt, rep_offs, rep_ptrs, rep_lens, rep_cnt);
-                rep_cnt = 0;
-            }
-        }
-        appended++;
+        parsed++;
     }
-    if (fcnt > 0 && rep_cnt > 0) {
-        replicate_batch_to_followers(b, topic_name, part_id, followers, fcnt, rep_offs, rep_ptrs, rep_lens, rep_cnt);
+
+    int64_t first_offset = -1;
+    uint32_t appended = parsed ? partition_append_batch(part, ptrs, lens, parsed, &first_offset) : 0;
+    if (fcnt > 0 && appended > 0) {
+        for (uint32_t i = 0; i < appended; ++i) offs[i] = (uint64_t)first_offset + i;
+        replicate_batch_to_followers(b, topic_name, part_id, followers, fcnt, offs, ptrs, lens, appended);
     }
-    free(topic_name);
+
+    free(ptrs); free(lens); free(offs); free(topic_name);
     send_produce_resp(sock, first_offset, appended == count ? 0 : -1,
                       appended == count ? "" : "Batch append partial/failed");
     return appended;
@@ -276,7 +337,7 @@ static void forward_to_controller(SimpleKafkaBroker *b, sk_socket_t sock, const 
     const BrokerInfo *bi = bk_find_broker_locked(b, cid);
     if (bi) { ctrl = *bi; has_ctrl = 1; }
     sk_mutex_unlock(&b->meta_lock);
-    if (has_ctrl) forward_to_broker(&ctrl, raw, sock);
+    if (has_ctrl) forward_to_broker(b, &ctrl, raw, sock);
     else send_status_resp(sock, SK_MSG_CREATE_TOPIC_RESPONSE, -1, "Controller unavailable");
 }
 
@@ -377,6 +438,59 @@ void bk_handle_replicate(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer 
     free(topic_name);
     int64_t rc = part ? partition_append_at(part, offset_u, msg_ptr, msg_len) : -1;
     send_status_resp(sock, SK_MSG_REPLICATE_RESPONSE, rc >= 0 ? 0 : -1, rc >= 0 ? "" : "Replication append failed");
+}
+
+void bk_handle_replicate_batch(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req) {
+    char *topic_name = proto_get_string(req);
+    uint32_t part_u = 0, count = 0;
+    if (!topic_name || !proto_get_u32(req, &part_u) || !proto_get_u32(req, &count) || count == 0) {
+        free(topic_name);
+        sendErrorResponse(sock, "Invalid batch replicate request");
+        return;
+    }
+    int32_t part_id = (int32_t)part_u;
+    sk_mutex_lock(&b->meta_lock);
+    BrokerTopic *t = bk_find_topic_locked(b, topic_name);
+    Partition *part = (t && part_id >= 0 && (size_t)part_id < t->partition_count) ? t->partitions[part_id].local_part : NULL;
+    sk_mutex_unlock(&b->meta_lock);
+    if (!part && b->cfg.mode == BROKER_MODE_ZOOKEEPER) {
+        bk_zk_load_topic(b, topic_name);
+        sk_mutex_lock(&b->meta_lock);
+        t = bk_find_topic_locked(b, topic_name);
+        part = (t && part_id >= 0 && (size_t)part_id < t->partition_count) ? t->partitions[part_id].local_part : NULL;
+        sk_mutex_unlock(&b->meta_lock);
+    }
+    free(topic_name);
+
+    if (!part) {
+        send_status_resp(sock, SK_MSG_REPLICATE_RESPONSE, -1, "Partition missing");
+        return;
+    }
+
+    uint64_t *offs = (uint64_t *)malloc(count * sizeof(*offs));
+    const uint8_t **ptrs = (const uint8_t **)malloc(count * sizeof(*ptrs));
+    uint32_t *lens = (uint32_t *)malloc(count * sizeof(*lens));
+    if (!offs || !ptrs || !lens) {
+        free(offs); free(ptrs); free(lens);
+        send_status_resp(sock, SK_MSG_REPLICATE_RESPONSE, -1, "Out of memory");
+        return;
+    }
+
+    uint32_t parsed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t off_u = 0;
+        uint32_t mlen = 0;
+        if (!proto_get_u64(req, &off_u) || !proto_get_u32(req, &mlen) || mlen > req->length - req->position) break;
+        offs[parsed] = off_u;
+        ptrs[parsed] = proto_buf_cdata(req) + req->position;
+        lens[parsed] = mlen;
+        req->position += mlen;
+        parsed++;
+    }
+    uint32_t done = parsed ? partition_append_batch_at(part, offs, ptrs, lens, parsed) : 0;
+    free(offs); free(ptrs); free(lens);
+    send_status_resp(sock, SK_MSG_REPLICATE_RESPONSE, done == count ? 0 : -1,
+                     done == count ? "" : "Batch replication append failed");
 }
 
 void bk_handle_topic_notification(SimpleKafkaBroker *b, sk_socket_t sock, ProtocolBuffer *req) {

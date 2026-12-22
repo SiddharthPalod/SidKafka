@@ -6,6 +6,7 @@ const SK_MSG_PRODUCE = 0x01;
 const SK_MSG_FETCH = 0x02;
 const SK_MSG_METADATA = 0x03;
 const SK_MSG_CREATE_TOPIC = 0x04;
+const SK_MSG_PRODUCE_BATCH = 0x07;
 const SK_MSG_COMMIT_OFFSET = 0x0a;
 const SK_MSG_FETCH_OFFSET = 0x0b;
 const SK_MSG_API_VERSIONS = 0x0c;
@@ -175,6 +176,37 @@ class SidKafka {
     return true;
   }
 
+  async metadata() {
+    const r = await this._request(Buffer.from([SK_MSG_METADATA]));
+    r.u8();
+    const err = r.i32();
+    const msg = r.str();
+    if (err !== 0) throw new SidKafkaError(msg || "metadata failed");
+    const brokers = [];
+    const bCount = r.u32();
+    for (let i = 0; i < bCount; i++) {
+      brokers.push({ id: r.i32(), host: r.str(), port: r.u16() });
+    }
+    const topics = {};
+    const tCount = r.u32();
+    for (let i = 0; i < tCount; i++) {
+      const tname = r.str();
+      const pCount = r.u32();
+      const parts = [];
+      for (let j = 0; j < pCount; j++) {
+        const id = r.i32();
+        const leaderId = r.i32();
+        const highWatermark = r.i64();
+        const rCount = r.u32();
+        const replicas = [];
+        for (let k = 0; k < rCount; k++) replicas.push(r.i32());
+        parts.push({ id, leader_id: leaderId, high_watermark: highWatermark, replicas });
+      }
+      topics[tname] = parts;
+    }
+    return { brokers, topics };
+  }
+
   async produce(topic, value, partition = 0) {
     const data = Buffer.isBuffer(value) ? value : Buffer.from(String(value), "utf8");
     const hdr = Buffer.allocUnsafe(8);
@@ -187,6 +219,53 @@ class SidKafka {
     const msg = r.str();
     if (err !== 0) throw new SidKafkaError(msg || "produce failed");
     return offset;
+  }
+
+  async produceBatch(topic, values, partition = 0) {
+    const hdr = Buffer.allocUnsafe(8);
+    hdr.writeInt32BE(partition, 0);
+    hdr.writeUInt32BE(values.length, 4);
+    const chunks = [Buffer.from([SK_MSG_PRODUCE_BATCH]), packStr(this._topic(topic)), hdr];
+    for (const v of values) {
+      const b = Buffer.isBuffer(v) ? v : Buffer.from(String(v), "utf8");
+      const lenBuf = Buffer.allocUnsafe(4);
+      lenBuf.writeUInt32BE(b.length, 0);
+      chunks.push(lenBuf, b);
+    }
+    const r = await this._request(Buffer.concat(chunks));
+    r.u8();
+    const offset = r.i64();
+    const err = r.i32();
+    const msg = r.str();
+    if (err !== 0) throw new SidKafkaError(msg || "produceBatch failed");
+    return offset;
+  }
+
+  async commitOffset(group, topic, partition, offset) {
+    const tail = Buffer.allocUnsafe(12);
+    tail.writeInt32BE(partition, 0);
+    tail.writeBigInt64BE(BigInt(offset), 4);
+    const r = await this._request(
+      Buffer.concat([Buffer.from([SK_MSG_COMMIT_OFFSET]), packStr(group), packStr(this._topic(topic)), tail])
+    );
+    r.u8();
+    const err = r.i32();
+    const msg = r.str();
+    if (err !== 0) throw new SidKafkaError(msg || "commitOffset failed");
+    return true;
+  }
+
+  async fetchOffset(group, topic, partition = 0) {
+    const tail = Buffer.allocUnsafe(4);
+    tail.writeInt32BE(partition, 0);
+    const r = await this._request(
+      Buffer.concat([Buffer.from([SK_MSG_FETCH_OFFSET]), packStr(group), packStr(this._topic(topic)), tail])
+    );
+    r.u8();
+    const off = r.i64();
+    const err = r.i32();
+    r.str();
+    return err === 0 && off >= 0 ? off : 0;
   }
 
   async fetch(topic, partition = 0, offset = 0, maxBytes = 65536) {

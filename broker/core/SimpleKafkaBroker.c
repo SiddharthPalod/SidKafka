@@ -91,6 +91,10 @@ static void dispatch_rpc(SimpleKafkaBroker *b, sk_socket_t sock, uint8_t msg_typ
             bk_handle_replicate(b, sock, frame);
             metrics_record_request(&b->metrics, msg_type, sk_now_us() - t0, req_len, 0, 1, 0, 0);
             break;
+        case SK_MSG_REPLICATE_BATCH:
+            bk_handle_replicate_batch(b, sock, frame);
+            metrics_record_request(&b->metrics, msg_type, sk_now_us() - t0, req_len, 0, 1, 0, 0);
+            break;
         case SK_MSG_TOPIC_NOTIFICATION:
             bk_handle_topic_notification(b, sock, frame);
             metrics_record_request(&b->metrics, msg_type, sk_now_us() - t0, 0, 0, 0, 0, 0);
@@ -205,6 +209,11 @@ SimpleKafkaBroker *broker_create(const BrokerConfig *cfg) {
     sk_mutex_init(&b->group_lock);
     sk_mutex_init(&b->q_lock);
     sk_cond_init(&b->q_not_empty);
+    sk_mutex_init(&b->peer_lock);
+    for (int i = 0; i < BROKER_PEER_POOL_CAP; ++i) {
+        b->peer_conns[i].sock = SK_INVALID_SOCKET;
+        sk_mutex_init(&b->peer_conns[i].io_lock);
+    }
     metrics_init(&b->metrics);
     sk_mkdir_p(b->cfg.data_dir);
     bk_load_consumer_offsets(b);
@@ -314,6 +323,11 @@ void broker_destroy(SimpleKafkaBroker *b) {
     sk_mutex_destroy(&b->group_lock);
     sk_mutex_destroy(&b->q_lock);
     sk_cond_destroy(&b->q_not_empty);
+    for (int i = 0; i < BROKER_PEER_POOL_CAP; ++i) {
+        if (b->peer_conns[i].sock != SK_INVALID_SOCKET) sk_socket_close(b->peer_conns[i].sock);
+        sk_mutex_destroy(&b->peer_conns[i].io_lock);
+    }
+    sk_mutex_destroy(&b->peer_lock);
     metrics_destroy(&b->metrics);
     free(b);
 }
