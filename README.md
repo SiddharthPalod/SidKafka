@@ -2,6 +2,10 @@
 
 A from-scratch, low-bloat **C** implementation of **Apache Kafka** and **Apache ZooKeeper** featuring both classical ZooKeeper-coordinated mode and modern **KRaft (Kafka Raft)** + **Tiered Storage** architectures.
 
+[![SidKafka Demo](https://img.youtube.com/vi/kqVdsc0a1_o/maxresdefault.jpg)](https://youtu.be/kqVdsc0a1_o)
+[Watch the full demo on YouTube](https://youtu.be/kqVdsc0a1_o)
+
+
 ## Why SidKafka?
 
 - **Faster Than Modern Kafka OMB**: Beats Modern Kafka (OpenMessaging Benchmark, `acks=1`) on 1-broker produce (**253,518 msg/s**, `1.69x`), 3-broker `rf=2` produce (**237,239 msg/s**, `1.19x`), and KRaft controller failover (**155.5 ms**, `1.29x`), and outperforms classic Kafka pulls by **13.16x** (**289,494 msg/s**).
